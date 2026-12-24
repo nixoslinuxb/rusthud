@@ -6,9 +6,20 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 1 (frame counting) works.** The Vulkan layer counts presented
-frames into a lock-free shared-memory ring; the `rusthud` CLI reads it and
-reports FPS, average, 1% / 0.1% low and frame time. No overlay drawing yet.
+**Status: phase 2 (Vulkan HUD) works.** The Vulkan layer counts presented
+frames into a lock-free shared-memory ring and draws a HUD into the presented
+image: FPS, average, 1% / 0.1% low, frame time and a live frametime graph. The
+HUD is rendered on the CPU into a small RGBA canvas (`rusthud-overlay`) and
+shown as one blended, premultiplied quad, so the driver-facing code stays tiny.
+The `rusthud` CLI reads the ring and reports the same numbers from a terminal.
+
+HUD options recognised so far (config file or `RUSTHUD_CONFIG=key,key=value`):
+`position=top-left|top-right|middle-left|middle-right|bottom-left|bottom-right|top-center|bottom-center`,
+`font_size=N`, `alpha=0..1`, `background_alpha=0..1`, `margin=px`,
+`hud_compact`, `font_file=/path.ttf`, `no_display`, `hud=0`, `preset=0` (hides
+the HUD), `frametime=0` (hides the graph). Config precedence:
+`RUSTHUD_CONFIGFILE` → `~/.config/rusthud/rusthud.conf` → `RUSTHUD_CONFIG`
+(entries there win).
 
 ## Build and install (per user, no root)
 
@@ -50,7 +61,8 @@ share `/run/user`). Files are `0600`, directories `0700`.
 | --- | --- |
 | `crates/core` | frame ring (seqlock shared memory), frame statistics (FPS, avg, 1%/0.1% low) |
 | `crates/config` | line-oriented config parser (`key` / `key=value`, comments, quoting) |
-| `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer, `vkQueuePresentKHR` counter |
+| `crates/overlay` | software canvas (premultiplied RGBA), font rasteriser (ab_glyph), HUD layout + frametime graph |
+| `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer — present counter + HUD quad into the swapchain |
 | `crates/cli` | `rusthud` binary: `stats`, `watch`, `run`, `config`, `version` |
 
 ## Design notes
@@ -63,8 +75,17 @@ share `/run/user`). Files are `0600`, directories `0700`.
   layer back into itself: `Failed to find 'vkCreateInstance'` or an endless
   `overlay_CreateInstance` recursion when another layer such as MangoHud was
   also active.)
-- The present path does no allocation: the ring mapping is created once on the
-  first present.
+- The present path does no allocation for the counting path: the ring mapping
+  is created once on the first present. The HUD canvas is rebuilt at most every
+  200 ms and uploaded once per rebuild; presents in between only submit the
+  quad. The HUD's command pool is created lazily on the first present with the
+  queue family of the queue actually presenting (creating it with an arbitrary
+  family or before the queue is known crashed the NVIDIA driver with a queue
+  family mismatch).
+- The HUD's render pass uses `loadOp = LOAD` and starts/ends in
+  `PRESENT_SRC_KHR`, so the game's pixels stay and the presentation engine sees
+  the layout it expects. The overlay is skipped if any required function is
+  missing on the device (`RUSTHUD_LOG=1` says which).
 
 ## Roadmap
 

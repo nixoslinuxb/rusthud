@@ -1,0 +1,594 @@
+//! Software overlay: a tiny premultiplied-alpha RGBA canvas, a text renderer
+//! on top of `ab_glyph`, and the HUD that turns live frame statistics into a
+//! picture. The Vulkan layer (and later the OpenGL shim) only has to show the
+//! canvas as one textured quad, which keeps the driver-facing code small and
+//! the drawing code testable without a GPU.
+
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use rusthud_config::Config;
+use rusthud_core::{stats_from_frames, FrameStats};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+pub const FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/local/JetBrainsMono-Regular.ttf",
+];
+
+/// RGBA8, premultiplied alpha, row-major, origin top-left.
+#[derive(Debug, Clone)]
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0; (width as usize) * (height as usize) * 4],
+        }
+    }
+
+    pub fn clear(&mut self, r: u8, g: u8, b: u8, a: u8) {
+        let premul = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+        let color = [premul(r), premul(g), premul(b), a];
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&color);
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || coverage <= 0.0 {
+            return;
+        }
+        let alpha = coverage.clamp(0.0, 1.0);
+        let inv = 1.0 - alpha;
+        let index = ((y as u32 * self.width + x as u32) * 4) as usize;
+        let dst = &mut self.pixels[index..index + 4];
+        let src = [r as f32 * alpha, g as f32 * alpha, b as f32 * alpha, 255.0 * alpha];
+        for channel in 0..4 {
+            dst[channel] = (src[channel] + dst[channel] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    /// Fills a rectangle with straight-alpha colour.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+        if w <= 0.0 || h <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let x0 = x.round() as i32;
+        let y0 = y.round() as i32;
+        let x1 = (x + w).round() as i32;
+        let y1 = (y + h).round() as i32;
+        let coverage = color[3] as f32 / 255.0;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                // Source-over with a full-coverage pixel of `color`.
+                if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 {
+                    continue;
+                }
+                let index = ((py as u32 * self.width + px as u32) * 4) as usize;
+                let dst = &mut self.pixels[index..index + 4];
+                let src = [color[0] as f32 * coverage, color[1] as f32 * coverage, color[2] as f32 * coverage, 255.0 * coverage];
+                let inv = 1.0 - coverage;
+                for channel in 0..4 {
+                    dst[channel] = (src[channel] + dst[channel] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    /// 1-pixel-wide line (Bresenham with alpha blending), for graphs/outlines.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 4]) {
+        let (mut x0, mut y0, x1, y1) = (
+            x0.round() as i32,
+            y0.round() as i32,
+            x1.round() as i32,
+            y1.round() as i32,
+        );
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let alpha = color[3] as f32 / 255.0;
+        loop {
+            self.blend_pixel(x0, y0, color[0], color[1], color[2], alpha);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    pub fn log(type_name: &str, msg: &str) {
+        if std::env::var_os("RUSTHUD_LOG").is_some() {
+            eprintln!("rusthud[{type_name}]: {msg}");
+        }
+    }
+}
+
+/// A loaded font ready to rasterise glyphs at any pixel size.
+#[derive(Clone)]
+pub struct HudFont {
+    font: FontArc,
+}
+
+impl HudFont {
+    pub fn load(bytes: &[u8]) -> Result<Self, String> {
+        FontArc::try_from_vec(bytes.to_vec())
+            .map(|font| Self { font })
+            .map_err(|e| format!("invalid font: {e}"))
+    }
+
+    /// Loads the first usable font: config's `font_file`, an embedded/fallback
+    /// list, or `None` when nothing is available (HUD then shows bars only).
+    pub fn discover(config: &Config) -> Option<(Self, PathBuf)> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(path) = config.get("font_file") {
+            candidates.push(PathBuf::from(path));
+        }
+        for candidate in FONT_CANDIDATES {
+            candidates.push(PathBuf::from(candidate));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for name in ["JetBrainsMonoNerdFont-Regular.ttf", "JetBrainsMono-Regular.ttf", "DejaVuSansMono.ttf"] {
+                candidates.push(home.join(".local/share/fonts").join(name));
+                candidates.push(home.join(".fonts").join(name));
+            }
+        }
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(font) = Self::load(&bytes) {
+                    return Some((font, path));
+                }
+            }
+        }
+        None
+    }
+
+    /// Width in pixels of `text` at `size_px`.
+    pub fn text_width(&self, text: &str, size_px: f32) -> f32 {
+        let scaled = self.font.as_scaled(PxScale::from(size_px));
+        text.chars()
+            .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+            .sum()
+    }
+
+    /// Line height in pixels at `size_px`.
+    pub fn line_height(&self, size_px: f32) -> f32 {
+        let scaled = self.font.as_scaled(PxScale::from(size_px));
+        scaled.ascent() - scaled.descent() + scaled.line_gap()
+    }
+
+    /// Draws `text` with its baseline at `(x, baseline_y)`. The canvas is
+    /// premultiplied, so coverage is folded into the colour before blending.
+    pub fn draw_text(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        size_px: f32,
+        color: [u8; 4],
+    ) -> f32 {
+        let scaled = self.font.as_scaled(PxScale::from(size_px));
+        let mut pen_x = x;
+        for ch in text.chars() {
+            let glyph_id = scaled.glyph_id(ch);
+            if let Some(glyph) = self.font.outline_glyph(scaled.scaled_glyph(ch)) {
+                let bounds = glyph.px_bounds();
+                let gx0 = pen_x + bounds.min.x;
+                let gy0 = baseline_y + bounds.min.y;
+                glyph.draw(|gx, gy, coverage| {
+                    let px = gx0 as i32 + gx as i32;
+                    let py = gy0 as i32 + gy as i32;
+                    canvas.blend_pixel(px, py, color[0], color[1], color[2], coverage * color[3] as f32 / 255.0);
+                });
+            }
+            pen_x += scaled.h_advance(glyph_id);
+        }
+        pen_x - x
+    }
+}
+
+/// What the HUD shows, parsed from a rusthud config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudPosition {
+    TopLeft,
+    TopRight,
+    MiddleLeft,
+    MiddleRight,
+    BottomLeft,
+    BottomRight,
+    TopCenter,
+    BottomCenter,
+}
+
+impl HudPosition {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or("top-left").trim().to_ascii_lowercase().as_str() {
+            "top-right" => Self::TopRight,
+            "middle-left" | "center-left" => Self::MiddleLeft,
+            "middle-right" | "center-right" => Self::MiddleRight,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            "top-center" => Self::TopCenter,
+            "bottom-center" => Self::BottomCenter,
+            _ => Self::TopLeft,
+        }
+    }
+}
+
+/// The options the phase-2 HUD understands; unknown keys are ignored.
+#[derive(Debug, Clone)]
+pub struct HudOptions {
+    pub enabled: bool,
+    pub position: HudPosition,
+    pub font_size: f32,
+    pub alpha: f32,
+    pub background_alpha: f32,
+    pub text_color: [u8; 4],
+    pub accent: [u8; 4],
+    pub margin: f32,
+    pub graph: bool,
+    pub compact: bool,
+}
+
+impl Default for HudOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: HudPosition::TopLeft,
+            font_size: 16.0,
+            alpha: 1.0,
+            background_alpha: 0.55,
+            text_color: [245, 245, 245, 255],
+            accent: [170, 215, 130, 255],
+            margin: 8.0,
+            graph: true,
+            compact: false,
+        }
+    }
+}
+
+impl HudOptions {
+    pub fn from_config(config: &Config) -> Self {
+        let mut options = Self::default();
+        if config.flag("no_display") || config.explicitly_false("hud") {
+            options.enabled = false;
+        }
+        if config.integer("preset") == Some(0) {
+            options.enabled = false;
+        }
+        options.position = HudPosition::parse(config.get("position"));
+        if let Some(size) = config.number("font_size") {
+            options.font_size = (size as f32).clamp(8.0, 96.0);
+        }
+        if let Some(alpha) = config.number("alpha") {
+            options.alpha = (alpha as f32).clamp(0.0, 1.0);
+        }
+        if let Some(bg) = config.number("background_alpha") {
+            options.background_alpha = (bg as f32).clamp(0.0, 1.0);
+        }
+        if let Some(margin) = config.number("margin") {
+            options.margin = (margin as f32).clamp(0.0, 200.0);
+        }
+        options.graph = !config.explicitly_false("frametime");
+        options.compact = config.flag("hud_compact");
+        options
+    }
+}
+
+/// Builds the HUD picture for one moment of frame statistics.
+///
+/// `history` is the recent run of frame timestamps (monotonic ns, oldest
+/// first) and is used for the frametime graph; `stats` is the computed summary
+/// for the same window.
+pub struct HudRenderer {
+    pub options: HudOptions,
+    pub font: Option<HudFont>,
+    history: VecDeque<u64>,
+    history_limit: usize,
+    canvas: Option<Canvas>,
+    last_size: (f32, bool),
+}
+
+impl HudRenderer {
+    pub fn new(options: HudOptions, font: Option<HudFont>) -> Self {
+        Self {
+            options,
+            font,
+            history: VecDeque::new(),
+            history_limit: 160,
+            canvas: None,
+            last_size: (0.0, false),
+        }
+    }
+
+    /// Adds one present timestamp and returns the stats over the last second.
+    pub fn push_frame(&mut self, ts_ns: u64) -> Option<FrameStats> {
+        self.history.push_back(ts_ns);
+        while self.history.len() > self.history_limit {
+            self.history.pop_front();
+        }
+        let frames: Vec<u64> = self.history.iter().copied().collect();
+        stats_from_frames(&frames, 1.0)
+    }
+
+    fn font_size(&self) -> f32 {
+        if self.options.compact { self.options.font_size * 0.85 } else { self.options.font_size }
+    }
+
+    /// Renders into the canvas (creating/resizing it as needed) and returns it.
+    pub fn draw(&mut self, stats: Option<&FrameStats>) -> &Canvas {
+        let size = self.font_size();
+        let graph_height: f32 = if self.options.graph { (size * 2.2).round() } else { 0.0 };
+        let line_height = self
+            .font
+            .as_ref()
+            .map(|f| f.line_height(size))
+            .unwrap_or(size * 1.3);
+        let pad = (size * 0.5).round();
+        let text_lines = if self.options.compact { 1.0 } else { 2.0 };
+        let height = (pad * 2.0 + line_height * text_lines + graph_height + 4.0).ceil() as u32;
+        // Width: enough for the two lines at the configured size, measured
+        // for a representative sample so it does not jump every frame.
+        let sample = if self.options.compact {
+            "FPS 100.0  1% 99.9".to_string()
+        } else {
+            "FPS 100.0  avg 100.0  1% 99.9".to_string()
+        };
+        let text_width = self
+            .font
+            .as_ref()
+            .map(|f| f.text_width(&sample, size))
+            .unwrap_or(size * 24.0);
+        let width = (text_width + pad * 2.0).ceil() as u32;
+        let width = width.max(120);
+
+        let need_new = match &self.canvas {
+            Some(canvas) => canvas.width != width || canvas.height != height,
+            None => true,
+        };
+        if need_new || self.last_size != (size, self.options.compact) {
+            self.canvas = Some(Canvas::new(width, height));
+            self.last_size = (size, self.options.compact);
+        }
+        let canvas = self.canvas.as_mut().expect("canvas exists");
+        let alpha = self.options.alpha;
+        let bg_alpha = (self.options.background_alpha * alpha * 255.0).round() as u8;
+        let text = self.options.text_color;
+        let accent = self.options.accent;
+        let text_alpha = (text[3] as f32 * alpha).round() as u8;
+        let accent_alpha = (accent[3] as f32 * alpha).round() as u8;
+        let text_color = [text[0], text[1], text[2], text_alpha];
+        let accent_color = [accent[0], accent[1], accent[2], accent_alpha];
+
+        canvas.clear(0, 0, 0, 0);
+        if bg_alpha > 0 {
+            canvas.fill_rect(0.0, 0.0, width as f32, height as f32, [12, 14, 16, bg_alpha]);
+        }
+
+        let (fps, avg, low1, frame_ms): (f32, f32, f32, f32) = match stats {
+            Some(s) => (s.fps as f32, s.avg_fps as f32, s.low1_fps as f32, s.frametime_ms as f32),
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
+        let line1 = if self.options.compact {
+            format!("FPS {:.1}  1% {:.1}", fps, low1)
+        } else {
+            format!("FPS {:.1}  avg {:.1}  1% {:.1}", fps, avg, low1)
+        };
+        let line2 = format!("frame {:.2} ms  0.1% {:.1}", frame_ms, stats.map(|s| s.low01_fps as f32).unwrap_or(0.0));
+
+        let baseline1 = pad + line_height * 0.78;
+        if let Some(font) = &self.font {
+            font.draw_text(canvas, &line1, pad, baseline1, size, text_color);
+            if !self.options.compact {
+                font.draw_text(canvas, &line2, pad, baseline1 + line_height, size * 0.85, text_color);
+            }
+        } else {
+            // No font: draw the frame as a small bar so the HUD still shows life.
+            let bar = ((fps / 120.0).clamp(0.0, 1.0) * (width as f32 - pad * 2.0)).max(2.0);
+            canvas.fill_rect(pad, pad, bar, line_height * 0.6, accent_color);
+        }
+
+        if self.options.graph && graph_height > 0.0 {
+            let graph_top = pad * 2.0 + line_height * text_lines + 2.0;
+            let graph_left = pad;
+            let graph_right = width as f32 - pad;
+            let graph_bottom = graph_top + graph_height - 2.0;
+            // Graph area background
+            canvas.fill_rect(graph_left, graph_top, graph_right - graph_left, graph_height - 2.0, [255, 255, 255, 26]);
+            let frames: Vec<u64> = self.history.iter().copied().collect();
+            if frames.len() >= 2 {
+                // Use the newest `history_limit` intervals; scale the y axis to
+                // the worst frametime (at least 25 ms so 60 fps sits low).
+                let mut deltas: Vec<f32> = frames
+                    .windows(2)
+                    .map(|pair| pair[1].saturating_sub(pair[0]) as f32 / 1e6)
+                    .collect();
+                let count = deltas.len();
+                let max_ms = deltas.iter().cloned().fold(25.0f32, f32::max);
+                let step = (graph_right - graph_left) / (self.history_limit.max(1) as f32);
+                let offset = graph_right - step * count as f32;
+                let mut previous: Option<(f32, f32)> = None;
+                for (index, ms) in deltas.drain(..).enumerate() {
+                    let x = offset + step * index as f32;
+                    let y = graph_bottom - (ms / max_ms).clamp(0.0, 1.0) * (graph_height - 4.0);
+                    if let Some((px, py)) = previous {
+                        canvas.line(px, py, x, y, accent_color);
+                    }
+                    previous = Some((x, y));
+                }
+            }
+        }
+        canvas
+    }
+
+    pub fn canvas(&self) -> Option<&Canvas> {
+        self.canvas.as_ref()
+    }
+}
+
+/// Where the HUD rectangle lands inside a framebuffer of `extent`, given the
+/// canvas size and the configured corner/centre position.
+pub fn place(
+    position: HudPosition,
+    extent: (u32, u32),
+    canvas: (u32, u32),
+    margin: f32,
+) -> (i32, i32) {
+    let (sw, sh) = (extent.0 as f32, extent.1 as f32);
+    let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+    let left = margin;
+    let right = sw - cw - margin;
+    let center_x = (sw - cw) / 2.0;
+    let top = margin;
+    let bottom = sh - ch - margin;
+    let center_y = (sh - ch) / 2.0;
+    let (x, y) = match position {
+        HudPosition::TopLeft => (left, top),
+        HudPosition::TopRight => (right, top),
+        HudPosition::MiddleLeft => (left, center_y),
+        HudPosition::MiddleRight => (right, center_y),
+        HudPosition::BottomLeft => (left, bottom),
+        HudPosition::BottomRight => (right, bottom),
+        HudPosition::TopCenter => (center_x, top),
+        HudPosition::BottomCenter => (center_x, bottom),
+    };
+    (x.round() as i32, y.round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_fill_and_alpha() {
+        let mut canvas = Canvas::new(8, 8);
+        canvas.clear(0, 0, 0, 0);
+        canvas.fill_rect(1.0, 2.0, 3.0, 2.0, [255, 0, 0, 255]);
+        let pixel = |canvas: &Canvas, x: u32, y: u32| {
+            let i = ((y * 8 + x) * 4) as usize;
+            [canvas.pixels[i], canvas.pixels[i + 1], canvas.pixels[i + 2], canvas.pixels[i + 3]]
+        };
+        assert_eq!(pixel(&canvas, 1, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel(&canvas, 3, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel(&canvas, 4, 2), [0, 0, 0, 0]);
+        assert_eq!(pixel(&canvas, 1, 1), [0, 0, 0, 0]);
+        // half-transparent red over transparent stays premultiplied
+        canvas.fill_rect(5.0, 0.0, 1.0, 1.0, [255, 0, 0, 128]);
+        assert_eq!(pixel(&canvas, 5, 0), [128, 0, 0, 128]);
+    }
+
+    fn test_font() -> Option<HudFont> {
+        let path = FONT_CANDIDATES.iter().find_map(|p| {
+            let path = std::path::Path::new(p);
+            if path.is_file() {
+                Some(path.to_path_buf())
+            } else {
+                None
+            }
+        })?;
+        HudFont::load(&std::fs::read(path).ok()?).ok()
+    }
+
+    #[test]
+    fn text_draws_something_inside_canvas() {
+        let Some(font) = test_font() else {
+            return; // no system font: nothing to verify here
+        };
+        let mut canvas = Canvas::new(120, 32);
+        canvas.clear(0, 0, 0, 0);
+        let width = font.draw_text(&mut canvas, "60.0", 4.0, 24.0, 20.0, [255, 255, 255, 255]);
+        assert!(width > 10.0);
+        let lit = canvas.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(lit > 50, "expected glyph pixels, got {lit}");
+    }
+
+    #[test]
+    fn placement_corners() {
+        let extent = (1920, 1080);
+        let canvas = (200, 100);
+        assert_eq!(place(HudPosition::TopLeft, extent, canvas, 8.0), (8, 8));
+        assert_eq!(place(HudPosition::TopRight, extent, canvas, 8.0), (1712, 8));
+        assert_eq!(place(HudPosition::BottomLeft, extent, canvas, 8.0), (8, 972));
+        assert_eq!(place(HudPosition::BottomRight, extent, canvas, 8.0), (1712, 972));
+        assert_eq!(place(HudPosition::TopCenter, extent, canvas, 8.0), (860, 8));
+        assert_eq!(place(HudPosition::MiddleLeft, extent, canvas, 8.0), (8, 490));
+    }
+
+    #[test]
+    fn hud_renders_fps_text_and_history() {
+        let Some(font) = test_font() else {
+            return;
+        };
+        let options = HudOptions::default();
+        let mut hud = HudRenderer::new(options, Some(font));
+        let mut t = 0u64;
+        let mut stats = None;
+        for _ in 0..60 {
+            t += 16_666_667;
+            stats = hud.push_frame(t);
+        }
+        let stats = stats.expect("stats after 60 frames");
+        assert!((stats.fps - 60.0).abs() < 0.5, "fps={}", stats.fps);
+        let canvas = hud.draw(Some(&stats));
+        assert!(canvas.width >= 120);
+        assert!(canvas.height > 20);
+        // Background was filled with something non-transparent.
+        assert!(canvas.pixels.chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn options_from_config() {
+        let config = Config::parse(
+            "position=bottom-right\nfont_size=20\nalpha=0.8\nbackground_alpha=0.3\nhud_compact\n",
+        )
+        .unwrap();
+        let options = HudOptions::from_config(&config);
+        assert_eq!(options.position, HudPosition::BottomRight);
+        assert_eq!(options.font_size, 20.0);
+        assert!((options.alpha - 0.8).abs() < 1e-6);
+        assert!((options.background_alpha - 0.3).abs() < 1e-6);
+        assert!(options.compact);
+        assert!(options.enabled);
+
+        let hidden = Config::parse("no_display\n").unwrap();
+        assert!(!HudOptions::from_config(&hidden).enabled);
+        let preset0 = Config::parse("preset=0\n").unwrap();
+        assert!(!HudOptions::from_config(&preset0).enabled);
+    }
+
+    #[test]
+    fn compact_hud_is_one_line() {
+        let Some(font) = test_font() else {
+            return;
+        };
+        let mut compact = HudOptions::default();
+        compact.compact = true;
+        let normal_height = HudRenderer::new(HudOptions::default(), None).draw(None).height;
+        let mut compact_hud = HudRenderer::new(compact, Some(font));
+        let compact_height = compact_hud.draw(None).height;
+        assert!(compact_height < normal_height, "{compact_height} vs {normal_height}");
+    }
+}

@@ -12,3 +12,5 @@ crate-type = ["cdylib"]
 ash.workspace = true
 libc.workspace = true
 rusthud-core.workspace = true
+rusthud-config.workspace = true
+rusthud-overlay.workspace = true

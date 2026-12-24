@@ -117,6 +117,19 @@ impl Config {
         }
     }
 
+    /// A flag given a falsy value (`0`, `false`, `no`, `off`). Absent or
+    /// valueless flags are not false: callers use this for options that are on
+    /// unless turned off, such as `hud=0`.
+    pub fn explicitly_false(&self, key: &str) -> bool {
+        match self.options.get(key) {
+            Some(Some(v)) => matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ),
+            _ => false,
+        }
+    }
+
     /// An integer option, if present and numeric.
     pub fn integer(&self, key: &str) -> Option<i64> {
         self.get(key).and_then(|v| v.trim().parse::<i64>().ok())

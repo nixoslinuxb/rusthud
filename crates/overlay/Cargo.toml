@@ -1,0 +1,10 @@
+[package]
+name = "rusthud-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph = "0.2.33"
+rusthud-core.workspace = true
+rusthud-config.workspace = true
