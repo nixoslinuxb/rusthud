@@ -596,6 +596,16 @@ impl HudRenderer {
         lines
     }
 
+    /// Discovers and attaches the system font (for layers that did not pass
+    /// one to `new`).
+    pub fn set_font_discovered(&mut self) {
+        if self.font.is_none() {
+            if let Some((font, _path)) = HudFont::discover(&Config::empty()) {
+                self.font = Some(font);
+            }
+        }
+    }
+
     /// Updates the system metric lines shown under the frame statistics.
     pub fn set_system_lines(&mut self, lines: Vec<String>) {
         self.system_lines = lines;

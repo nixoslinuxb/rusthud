@@ -6,7 +6,15 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 3 (system metrics) works.** The Vulkan layer counts presented
+**Status: phase 5 (OpenGL) works.** The Vulkan layer and the OpenGL shim
+(`librusthud_gl.so`, `LD_PRELOAD`ed by `rusthud run`) both count frames into the
+same ring and draw the same HUD: OpenGL via `eglSwapBuffers` /
+`eglSwapBuffersWithDamageKHR` / `glXSwapBuffers` hooks (including the
+`eglGetProcAddress`/`glXGetProcAddress` lookups some renderers use) and a
+GLSL 330 core quad over the backbuffer, restoring the game's GL state
+afterwards. `rusthud ctl` works for both APIs. 32-bit builds are not there yet.
+
+**Phase 3 (system metrics):** The Vulkan layer counts presented
 frames into a lock-free shared-memory ring and draws a HUD into the presented
 image: FPS, average, 1% / 0.1% low, frame time, a live frametime graph and —
 when enabled — CPU load/temperature/frequency, GPU load/temperature/power/fan/
@@ -84,7 +92,9 @@ share `/run/user`). Files are `0600`, directories `0700`.
 | `crates/config` | line-oriented config parser (`key` / `key=value`, comments, quoting) |
 | `crates/metrics` | CPU/GPU/RAM/swap/disk/network/process collectors (proc, sysfs, `nvidia-smi`) with pure text parsers |
 | `crates/overlay` | software canvas (premultiplied RGBA), font rasteriser (ab_glyph), HUD layout + frametime graph + system lines |
+| `crates/control` | HUD control state, layered config loader and the per-process control socket (`rusthud ctl`) |
 | `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer — present counter + HUD quad into the swapchain |
+| `crates/gl-shim` | `librusthud_gl.so`: `LD_PRELOAD` shim for OpenGL/EGL/GLX — frame counter + HUD quad |
 | `crates/cli` | `rusthud` binary: `stats`, `watch`, `run`, `config`, `version` |
 
 ## Design notes

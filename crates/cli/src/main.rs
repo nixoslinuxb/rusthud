@@ -238,6 +238,18 @@ fn cmd_watch(args: &[String]) -> i32 {
     }
 }
 
+fn gl_shim_path() -> Option<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    let candidate = data.join("rusthud").join("librusthud_gl.so");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let mut program = args;
     if program.first().map(String::as_str) == Some("--") {
@@ -247,10 +259,23 @@ fn cmd_run(args: &[String]) -> i32 {
         eprintln!("rusthud run: missing program (usage: rusthud run -- PROGRAM [ARGS...])");
         return 2;
     };
-    let status = Command::new(command)
-        .args(rest)
-        .env("RUSTHUD", "1")
-        .status();
+    // RUSTHUD=1 enables the Vulkan implicit layer; LD_PRELOAD brings in the
+    // OpenGL shim (ignored by Vulkan-only programs). Both are harmless when
+    // the program uses neither API.
+    let mut cmd = Command::new(command);
+    cmd.args(rest).env("RUSTHUD", "1");
+    if let Some(gl) = gl_shim_path() {
+        let previous = std::env::var("LD_PRELOAD").unwrap_or_default();
+        if !previous.split(':').any(|p| p == gl.to_string_lossy()) {
+            let value = if previous.is_empty() {
+                gl.to_string_lossy().to_string()
+            } else {
+                format!("{}:{previous}", gl.to_string_lossy())
+            };
+            cmd.env("LD_PRELOAD", value);
+        }
+    }
+    let status = cmd.status();
     match status {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {

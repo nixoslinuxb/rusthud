@@ -113,11 +113,32 @@ name = "rusthud-config"
 version = "0.1.0"
 
 [[package]]
+name = "rusthud-control"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusthud-config",
+ "rusthud-core",
+ "rusthud-overlay",
+]
+
+[[package]]
 name = "rusthud-core"
 version = "0.1.0"
 dependencies = [
  "libc",
  "memmap2",
+]
+
+[[package]]
+name = "rusthud-gl-shim"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusthud-control",
+ "rusthud-core",
+ "rusthud-metrics",
+ "rusthud-overlay",
 ]
 
 [[package]]
@@ -145,6 +166,7 @@ dependencies = [
  "ash",
  "libc",
  "rusthud-config",
+ "rusthud-control",
  "rusthud-core",
  "rusthud-metrics",
  "rusthud-overlay",

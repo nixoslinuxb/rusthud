@@ -1,0 +1,16 @@
+[package]
+name = "rusthud-gl-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rusthud_gl"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true
+rusthud-core.workspace = true
+rusthud-overlay.workspace = true
+rusthud-metrics.workspace = true
+rusthud-control.workspace = true

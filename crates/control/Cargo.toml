@@ -1,0 +1,11 @@
+[package]
+name = "rusthud-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusthud-config.workspace = true
+rusthud-overlay.workspace = true
+rusthud-core.workspace = true
+libc.workspace = true

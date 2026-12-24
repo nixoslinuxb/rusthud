@@ -15,3 +15,4 @@ rusthud-core.workspace = true
 rusthud-config.workspace = true
 rusthud-overlay.workspace = true
 rusthud-metrics.workspace = true
+rusthud-control.workspace = true
