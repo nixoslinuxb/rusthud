@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/config", "crates/metrics", "crates/overlay", "crates/control", "crates/gl-shim", "crates/vk-layer", "crates/cli"]
+members = ["crates/core", "crates/config", "crates/metrics", "crates/overlay", "crates/control", "crates/log", "crates/plot", "crates/gl-shim", "crates/vk-layer", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,8 @@ rusthud-config = { path = "crates/config" }
 rusthud-overlay = { path = "crates/overlay" }
 rusthud-metrics = { path = "crates/metrics" }
 rusthud-control = { path = "crates/control" }
+rusthud-log = { path = "crates/log" }
+rusthud-plot = { path = "crates/plot" }
 
 [profile.release]
 opt-level = 3

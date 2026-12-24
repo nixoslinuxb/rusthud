@@ -14,7 +14,7 @@ crates/vk-layer   cdylib: Vulkan implicit layer, present hook + HUD quad        
 crates/gl-shim    cdylib: LD_PRELOAD EGL/GLX/OpenGL hook + HUD quad                                     [done: 64-bit]
 crates/overlay    software canvas, font rasteriser (ab_glyph), text, lines, HUD, frametime graph       [done: FPS HUD]
 crates/metrics    CPU/GPU(nvidia-smi+sysfs)/RAM/swap/disk/net/process collectors                      [done: core metrics]
-crates/ipc        control socket protocol + rusthud-ctl                                                [phase 4]
+crates/control    HUD control state, layered config, control socket + ctl, logger handle                 [done]
 crates/daemon     rusthudd: central metrics/ring aggregator (also feeds Omarchy Remote)               [phase 3]
 bin/rusthud       CLI/shim launcher: `rusthud run`, `rusthud stats`, `rusthud-ctl`, `rusthud-plot`     [started]
 data/             example config, implicit-layer JSON, presets                                         [started]
@@ -31,7 +31,7 @@ data/             example config, implicit-layer JSON, presets                  
 | 4 | config precedence, presets 0–4 + presets.conf, toggle keys, reload; evdev keys; `rusthud-ctl` | compatible config, full HUD control | 5–6 d (done: layered config, presets 0-4, `rusthud ctl` over Unix socket with toggle/preset/position/reload; custom presets.conf + evdev keys pending) |
 | 5 | OpenGL/EGL/GLX shim, GL overlay drawing, i686 build, `--dlsym` | OpenGL games and 32-bit | 1–1.5 wk (done: 64-bit EGL/GLX shim with HUD; i686 build pending) |
 | 6 | FPS limit + vsync: present mode override, early/late wait, limit list + cycling, `gl_vsync` | limit and vsync working | 4–6 d (done: fps_limit late/early in Vulkan+OpenGL, live cycling, vsync/vulkan_present_mode/gl_vsync) |
-| 7 | CSV logging (interval/duration/autostart/versioning), summary percentiles, `rusthud-plot` | benchmark CSV + SVG | 3–4 d |
+| 7 | CSV logging (interval/duration/autostart/versioning), summary percentiles, `rusthud-plot` | benchmark CSV + SVG | 3–4 d (done: `crates/log`, `crates/plot`, `rusthud plot`; upload to flightlessmango.com stays out of scope) |
 | 8 | remaining metrics/options: `exec=`, `custom_text`, multi-GPU, `full`, `hud_compact`, `horizontal`, glyph ranges, `temp_fahrenheit`, `time`, `version`, blacklist | ≥95% of MangoHud options | 1 wk |
 | 9 | packaging (PKGBUILD/AUR), release x86_64 + i686, Steam/Proton/Heroic test matrix, README/troubleshooting | 0.8→1.0 candidate | 1–1.5 wk |
 | 10 | HDR/10-bit notes, EAC/BattlEye notes, gamescope note, performance profile, long play tests | **v1.0** | 1 wk |

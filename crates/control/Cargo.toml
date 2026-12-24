@@ -8,4 +8,5 @@ license.workspace = true
 rusthud-config.workspace = true
 rusthud-overlay.workspace = true
 rusthud-core.workspace = true
+rusthud-log.workspace = true
 libc.workspace = true

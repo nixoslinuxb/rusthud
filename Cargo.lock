@@ -104,6 +104,7 @@ dependencies = [
  "rusthud-config",
  "rusthud-core",
  "rusthud-metrics",
+ "rusthud-plot",
  "serde",
  "serde_json",
 ]
@@ -119,6 +120,7 @@ dependencies = [
  "libc",
  "rusthud-config",
  "rusthud-core",
+ "rusthud-log",
  "rusthud-overlay",
 ]
 
@@ -142,6 +144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusthud-log"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusthud-config",
+ "rusthud-core",
+]
+
+[[package]]
 name = "rusthud-metrics"
 version = "0.1.0"
 dependencies = [
@@ -157,6 +168,13 @@ dependencies = [
  "rusthud-config",
  "rusthud-core",
  "rusthud-metrics",
+]
+
+[[package]]
+name = "rusthud-plot"
+version = "0.1.0"
+dependencies = [
+ "rusthud-log",
 ]
 
 [[package]]

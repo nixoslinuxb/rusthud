@@ -358,9 +358,19 @@ impl GlHud {
     }
 
     unsafe fn draw(&mut self, ts_ns: u64, width: i32, height: i32) -> bool {
-        // Pick up control changes (toggle, preset, position, reload).
+        self.frames.push_back(ts_ns);
+        while self.frames.len() > 240 {
+            self.frames.pop_front();
+        }
+        self.renderer.push_frame(ts_ns);
+        let stats: Option<FrameStats> = {
+            let frames: Vec<u64> = self.frames.iter().copied().collect();
+            stats_from_frames(&frames, 1.0)
+        };
+        // Pick up control changes (toggle, preset, position, reload) and run the
+        // CSV logger; logging works while the HUD is hidden too.
         {
-            let control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            let mut control = self.control.lock().unwrap_or_else(|p| p.into_inner());
             if control.version != self.control_version {
                 self.control_version = control.version;
                 self.renderer.options = control.options.clone();
@@ -368,15 +378,11 @@ impl GlHud {
                 self.last_draw_ns = 0;
                 self.last_metrics_ns = 0;
             }
+            control.logger.tick(ts_ns, stats.as_ref());
             if !control.visible || !control.options.enabled {
                 return false;
             }
         }
-        self.frames.push_back(ts_ns);
-        while self.frames.len() > 240 {
-            self.frames.pop_front();
-        }
-        self.renderer.push_frame(ts_ns);
         let refresh = self.last_draw_ns == 0 || ts_ns.saturating_sub(self.last_draw_ns) >= 200_000_000;
         if width <= 0 || height <= 0 || (self.texture_w == 0 && !refresh) {
             return false;
@@ -393,8 +399,6 @@ impl GlHud {
                     self.renderer.set_system_lines(lines);
                 }
             }
-            let frames: Vec<u64> = self.frames.iter().copied().collect();
-            let stats: Option<FrameStats> = stats_from_frames(&frames, 1.0);
             let canvas = self.renderer.draw(stats.as_ref());
             if canvas.width > 0 && canvas.height > 0 {
                 new_pixels = Some(canvas.pixels.clone());

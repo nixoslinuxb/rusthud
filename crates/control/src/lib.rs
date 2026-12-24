@@ -3,6 +3,7 @@
 //! the per-process Unix control socket `rusthud ctl` talks to.
 
 use rusthud_config::Config;
+use rusthud_log::Logger;
 use rusthud_overlay::{HudFont, HudOptions};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -112,6 +113,8 @@ pub struct Control {
     pub vk_present_mode: Option<String>,
     /// `vsync` from the config as the Vulkan mapping when present_mode is not set.
     pub vk_vsync: Option<i64>,
+    /// CSV frame logger (`output_folder`, `log_*` keys; toggled via `ctl log`).
+    pub logger: Logger,
 }
 
 impl Control {
@@ -142,15 +145,20 @@ impl Control {
             gl_vsync: None,
             vk_present_mode: None,
             vk_vsync: None,
+            logger: Logger::with_config(None),
         }
     }
 
-    /// Applies the limiter and vsync keys from a parsed config.
+    /// Applies the limiter, vsync and logging keys from a parsed config.
     pub fn apply_runtime_config(&mut self, config: &Config) {
         self.limit = LimitSettings::parse(config);
         self.gl_vsync = config.integer("gl_vsync").map(|v| v as i32);
         self.vk_vsync = config.integer("vsync");
         self.vk_present_mode = config.get("vulkan_present_mode").map(|v| v.trim().to_ascii_uppercase());
+        // Keep a running log untouched; otherwise adopt the new log settings.
+        if !self.logger.is_active() {
+            self.logger = Logger::from_config(config);
+        }
     }
 
     /// The Vulkan present mode the layer should force, if any.
@@ -199,7 +207,7 @@ impl Control {
 
     pub fn status(&self) -> String {
         format!(
-            "visible={} preset={} position={:?} font_size={} enabled={} fps_limit={} method={} vsync={} version={}",
+            "visible={} preset={} position={:?} font_size={} enabled={} fps_limit={} method={} vsync={} log={} version={}",
             if self.visible { 1 } else { 0 },
             self.preset,
             self.options.position,
@@ -208,6 +216,11 @@ impl Control {
             self.limit.current(),
             if self.limit.late { "late" } else { "early" },
             self.vulkan_present_mode().unwrap_or("game"),
+            if self.logger.is_active() {
+                format!("on:{}", self.logger.rows())
+            } else {
+                "off".to_string()
+            },
             self.version,
         )
     }
@@ -245,6 +258,7 @@ pub fn control_for_process() -> (Arc<Mutex<Control>>, Option<HudFont>) {
     };
     let _ = FONT.set(font.clone());
     let mut state = Control::from_options(options, preset);
+    state.logger = Logger::from_config(&config);
     state.apply_runtime_config(&config);
     let control = Arc::new(Mutex::new(state));
     *cell = Some(control.clone());
@@ -438,6 +452,25 @@ pub fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> Stri
             }
             _ => "error: gl_vsync must be -1..16 (-1 adaptive, 0 off, 1 on, n sync to refresh/n)".into(),
         },
+        ("log", Some("on")) => {
+            let now = rusthud_core::now_monotonic_ns().unwrap_or(0);
+            match control.logger.start(now) {
+                Ok(()) => format!("ok {}", control.status()),
+                Err(error) => format!("error: {error}"),
+            }
+        }
+        ("log", Some("off")) => {
+            control.logger.stop();
+            format!("ok {}", control.status())
+        }
+        ("log", Some("toggle")) => {
+            let now = rusthud_core::now_monotonic_ns().unwrap_or(0);
+            match control.logger.toggle(now) {
+                Ok(_) => format!("ok {}", control.status()),
+                Err(error) => format!("error: {error}"),
+            }
+        }
+        ("log", _) => format!("ok {}", control.logger.status()),
         ("reload", _) => {
             let (config, errors) = load_layered_config();
             let options = HudOptions::from_config(&config);

@@ -1,0 +1,10 @@
+[package]
+name = "rusthud-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+rusthud-config.workspace = true
+rusthud-core.workspace = true

@@ -6,7 +6,19 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 6 (frame limiter + vsync) works.** `fps_limit=60,30,0` (or
+**Status: phase 7 (CSV logging + plotter) works.** With `output_folder=DIR`
+configured, a log is written as `<app>_YYYY-MM-DD_HH-MM-SS.csv` (or
+`output_file=name.csv`): one row per present (or per `log_interval` ms) with
+`time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps`. `autostart_log=N`
+starts it N seconds after the first frame, `log_duration=N` stops it after N
+seconds and writes a `# summary` line (frames, seconds, avg, 1% and 0.1% low),
+`log_versioning` adds `#` header lines. `rusthud ctl log on|off|toggle` starts
+and stops logging live (works with the HUD hidden). `rusthud plot --out
+chart.svg LOG.csv|FOLDER...` draws frametime-over-time lines for one or more
+logs (directories contribute their `*.csv` files), with a legend of average
+and 1% low.
+
+**Phase 6 (frame limiter + vsync):** `fps_limit=60,30,0` (or
 `+`-separated) limits the frame rate in both the Vulkan present path and the
 OpenGL swap hook, with `fps_limit_method=late` (present first, sleep after —
 lowest latency, the default) or `early` (sleep before presenting). `rusthud ctl
@@ -46,7 +58,9 @@ CPU/GPU/RAM, 4 detailed), `position=top-left|top-right|middle-left|middle-right|
 `io_read`/`io_write`, `network`, or `full` for the common set — explicit keys
 override the preset, `key=0` turns a metric off. System metrics are sampled
 once a second. Frame pacing: `fps_limit=60,30,0`, `fps_limit_method=late|early`,
-`vsync=0..3`, `vulkan_present_mode=...`, `gl_vsync=-1..n`. (Inside
+`vsync=0..3`, `vulkan_present_mode=...`, `gl_vsync=-1..n`; logging:
+`output_folder=DIR`, `output_file=name.csv`, `log_interval=ms`,
+`log_duration=seconds`, `autostart_log=seconds`, `log_versioning`. (Inside
 `RUSTHUD_CONFIG`, which separates options with commas, use `+` inside lists:
 `RUSTHUD_CONFIG="fps_limit=30+60+0"`; in a config file commas are fine.)
 
@@ -60,8 +74,8 @@ While a game runs, `rusthud ctl` talks to its control socket
 (`$XDG_RUNTIME_DIR/rusthud/control-<pid>.sock`, last-used process when `--pid` is
 omitted): `rusthud ctl status`, `hud on|off|toggle`, `preset 0-4`, `next`,
 `prev`, `position bottom-right`, `reload`, `fps_limit 45|off|next`,
-`vsync location: off|on|mailbox|adaptive`, `gl_vsync 0`. Preset changes keep
-the configured position/size/style.
+`vsync off|on|mailbox|adaptive`, `gl_vsync 0`, `log on|off|toggle`. Preset
+changes keep the configured position/size/style.
 
 ## Build and install (per user, no root)
 
@@ -107,6 +121,8 @@ share `/run/user`). Files are `0600`, directories `0700`.
 | `crates/metrics` | CPU/GPU/RAM/swap/disk/network/process collectors (proc, sysfs, `nvidia-smi`) with pure text parsers |
 | `crates/overlay` | software canvas (premultiplied RGBA), font rasteriser (ab_glyph), HUD layout + frametime graph + system lines |
 | `crates/control` | HUD control state, layered config loader and the per-process control socket (`rusthud ctl`) |
+| `crates/log` | CSV frame logger (interval/duration/autostart/versioning) and CSV parser |
+| `crates/plot` | SVG frametime charts from one or more logs (`rusthud plot`) |
 | `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer — present counter + HUD quad into the swapchain |
 | `crates/gl-shim` | `librusthud_gl.so`: `LD_PRELOAD` shim for OpenGL/EGL/GLX — frame counter + HUD quad |
 | `crates/cli` | `rusthud` binary: `stats`, `watch`, `run`, `config`, `version` |

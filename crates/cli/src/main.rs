@@ -21,6 +21,7 @@ USAGE:
     rusthud run [--] PROGRAM [ARGS...]
     rusthud metrics [--json] [--watch] [--interval MS] [--pid PID]
     rusthud ctl [--pid PID] [--socket FILE] COMMAND [ARGS...]
+    rusthud plot [--out FILE.svg] [--title TITLE] LOG.csv|FOLDER...
     rusthud config [--layered] [FILE]
     rusthud version
     rusthud help
@@ -34,7 +35,10 @@ run     Start PROGRAM with RUSTHUD=1 so the installed Vulkan layer records its
 metrics Print CPU/GPU/RAM/disk/network metrics once (or keep printing with
         --watch); --json gives one object per line for other programs.
 ctl     Talk to a running game's control socket: status, hud on|off|toggle,
-        preset 0-4, next, prev, position <place>, reload.
+        preset 0-4, next, prev, position <place>, reload,
+        fps_limit <n|off|next>, vsync <mode>, gl_vsync <n>, log on|off|toggle.
+plot    Draw one or more CSV logs (written with output_folder in the config)
+        into an SVG frametime chart; folders contribute their *.csv files.
 config  Parse a rusthud config file and show what was understood.
 ";
 
@@ -54,6 +58,7 @@ fn main() {
         Some("run") => cmd_run(&args[1..]),
         Some("metrics") => cmd_metrics(&args[1..]),
         Some("ctl") => cmd_ctl(&args[1..]),
+        Some("plot") => cmd_plot(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some(other) => {
             eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
@@ -425,6 +430,62 @@ fn cmd_ctl(args: &[String]) -> i32 {
     }
     eprintln!("rusthud ctl: no running rusthud process (is the game started with RUSTHUD=1?)");
     1
+}
+
+fn cmd_plot(args: &[String]) -> i32 {
+    let mut out: Option<PathBuf> = None;
+    let mut title = String::from("rusthud frametime");
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out = args.get(i).map(PathBuf::from);
+            }
+            "--title" => {
+                i += 1;
+                if let Some(value) = args.get(i) {
+                    title = value.clone();
+                }
+            }
+            other => inputs.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        eprintln!("rusthud plot: usage: rusthud plot [--out FILE.svg] [--title TITLE] LOG.csv|FOLDER...");
+        return 2;
+    }
+    let files = rusthud_plot::collect_files(&inputs);
+    if files.is_empty() {
+        eprintln!("rusthud plot: no .csv files found");
+        return 1;
+    }
+    let series = match rusthud_plot::load_series(&files) {
+        Ok(series) => series,
+        Err(error) => {
+            eprintln!("rusthud plot: {error}");
+            return 1;
+        }
+    };
+    let svg = rusthud_plot::render_svg(&series, &title);
+    match out {
+        Some(path) => match rusthud_plot::write_svg(&path, &svg) {
+            Ok(()) => {
+                println!("wrote {} ({} series)", path.display(), series.len());
+                0
+            }
+            Err(error) => {
+                eprintln!("rusthud plot: cannot write {}: {error}", path.display());
+                1
+            }
+        },
+        None => {
+            print!("{svg}");
+            0
+        }
+    }
 }
 
 fn cmd_config(args: &[String]) -> i32 {

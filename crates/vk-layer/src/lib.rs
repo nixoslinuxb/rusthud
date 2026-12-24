@@ -952,9 +952,21 @@ unsafe fn draw_hud(
     if image_index as usize >= overlay.framebuffers.len() {
         return false;
     }
-    // Pick up control changes (toggle, preset, position, reload).
+    // Frame history feeds the HUD graph, the logger and the stats.
+    overlay.frames.push_back(frame_ts_ns);
+    while overlay.frames.len() > 240 {
+        overlay.frames.pop_front();
+    }
+    // Keep the renderer's own history in step (it feeds the frametime graph).
+    overlay.hud.push_frame(frame_ts_ns);
+    let stats: Option<FrameStats> = {
+        let frames: Vec<u64> = overlay.frames.iter().copied().collect();
+        stats_from_frames(&frames, 1.0)
+    };
+    // Pick up control changes (toggle, preset, position, reload) and run the
+    // CSV logger; logging works while the HUD is hidden too.
     {
-        let control = overlay.control.lock().unwrap_or_else(|p| p.into_inner());
+        let mut control = overlay.control.lock().unwrap_or_else(|p| p.into_inner());
         if control.version != overlay.control_version {
             overlay.control_version = control.version;
             overlay.hud.options = control.options.clone();
@@ -962,6 +974,7 @@ unsafe fn draw_hud(
             overlay.last_draw_ns = 0;
             overlay.last_metrics_ns = 0;
         }
+        control.logger.tick(frame_ts_ns, stats.as_ref());
         if !control.visible || !control.options.enabled {
             return false;
         }
@@ -969,12 +982,6 @@ unsafe fn draw_hud(
 
     // Refresh the canvas at most every HUD_REFRESH_NS; between refreshes the
     // previous texture is reused and only the quad is drawn.
-    overlay.frames.push_back(frame_ts_ns);
-    while overlay.frames.len() > 240 {
-        overlay.frames.pop_front();
-    }
-    // Keep the renderer's own history in step (it feeds the frametime graph).
-    overlay.hud.push_frame(frame_ts_ns);
     let refresh = overlay.last_draw_ns == 0 || frame_ts_ns.saturating_sub(overlay.last_draw_ns) >= HUD_REFRESH_NS;
     let mut updated = false;
     let canvas_size = if refresh {
@@ -989,8 +996,6 @@ unsafe fn draw_hud(
                 overlay.hud.set_system_lines(lines);
             }
         }
-        let frames: Vec<u64> = overlay.frames.iter().copied().collect();
-        let stats: Option<FrameStats> = stats_from_frames(&frames, 1.0);
         let canvas = overlay.hud.draw(stats.as_ref());
         let (w, h) = (canvas.width, canvas.height);
         let pixels = canvas.pixels.clone();
