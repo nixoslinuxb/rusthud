@@ -8,3 +8,4 @@ license.workspace = true
 ab_glyph = "0.2.33"
 rusthud-core.workspace = true
 rusthud-config.workspace = true
+rusthud-metrics.workspace = true

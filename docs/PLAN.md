@@ -13,7 +13,7 @@ crates/config     config parser/model shared by HUD, logging, limits            
 crates/vk-layer   cdylib: Vulkan implicit layer, present hook + HUD quad                                [done: counting + HUD]
 crates/gl-shim    cdylib: LD_PRELOAD EGL/GLX/OpenGL hook                                               [phase 5]
 crates/overlay    software canvas, font rasteriser (ab_glyph), text, lines, HUD, frametime graph       [done: FPS HUD]
-crates/metrics    CPU/GPU(NVML+sysfs)/RAM/swap/disk/net/battery/game-process collectors              [phase 3]
+crates/metrics    CPU/GPU(nvidia-smi+sysfs)/RAM/swap/disk/net/process collectors                      [done: core metrics]
 crates/ipc        control socket protocol + rusthud-ctl                                                [phase 4]
 crates/daemon     rusthudd: central metrics/ring aggregator (also feeds Omarchy Remote)               [phase 3]
 bin/rusthud       CLI/shim launcher: `rusthud run`, `rusthud stats`, `rusthud-ctl`, `rusthud-plot`     [started]
@@ -27,7 +27,7 @@ data/             example config, implicit-layer JSON, presets                  
 | 0 | workspace, CI, core ring/stats + tests, config parser | `cargo test` green | 3–4 d (done) |
 | 1 | Vulkan layer: negotiate + present hook + shm ring; `rusthud run`; FPS via CLI | FPS for Vulkan apps (vkcube/mpv/Proton) | 4–6 d (done) |
 | 2 | Overlay (Vulkan): draw list, font rasteriser/atlas, text, lines/bars/histogram, background/border/rounding, position/alpha/scale | visible HUD: FPS, frametime graph | 1.5–2 wk (done: FPS, avg, 1%/0.1% low, frame ms, frametime graph, position/alpha/font-size/compact) |
-| 3 | metrics crate: CPU/cores/MHz/temp, RAM/swap, disk/net, NVML GPU (fan/power/clock/throttle), game process, battery/gamepad, MPRIS; `rusthudd` socket | all base metrics in HUD | 1 wk |
+| 3 | metrics crate: CPU/cores/MHz/temp, RAM/swap, disk/net, NVML GPU (fan/power/clock/throttle), game process, battery/gamepad, MPRIS; `rusthudd` socket | all base metrics in HUD | 1 wk (done: CPU/GPU/RAM/disk/net/process in HUD + `rusthud metrics`; battery/gamepad/MPRIS/daemon pending) |
 | 4 | config precedence, presets 0–4 + presets.conf, toggle keys, reload; evdev keys; `rusthud-ctl` | compatible config, full HUD control | 5–6 d |
 | 5 | OpenGL/EGL/GLX shim, GL overlay drawing, i686 build, `--dlsym` | OpenGL games and 32-bit | 1–1.5 wk |
 | 6 | FPS limit + vsync: present mode override, early/late wait, limit list + cycling, `gl_vsync` | limit and vsync working | 4–6 d |

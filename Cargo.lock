@@ -103,6 +103,7 @@ version = "0.1.0"
 dependencies = [
  "rusthud-config",
  "rusthud-core",
+ "rusthud-metrics",
  "serde",
  "serde_json",
 ]
@@ -120,12 +121,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusthud-metrics"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+]
+
+[[package]]
 name = "rusthud-overlay"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "rusthud-config",
  "rusthud-core",
+ "rusthud-metrics",
 ]
 
 [[package]]
@@ -136,6 +146,7 @@ dependencies = [
  "libc",
  "rusthud-config",
  "rusthud-core",
+ "rusthud-metrics",
  "rusthud-overlay",
 ]
 

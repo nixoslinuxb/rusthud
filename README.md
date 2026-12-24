@@ -6,9 +6,13 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 2 (Vulkan HUD) works.** The Vulkan layer counts presented
+**Status: phase 3 (system metrics) works.** The Vulkan layer counts presented
 frames into a lock-free shared-memory ring and draws a HUD into the presented
-image: FPS, average, 1% / 0.1% low, frame time and a live frametime graph. The
+image: FPS, average, 1% / 0.1% low, frame time, a live frametime graph and —
+when enabled — CPU load/temperature/frequency, GPU load/temperature/power/fan/
+clocks/VRAM (NVIDIA via `nvidia-smi`, AMD/Intel via `sysfs`), RAM/swap, disk
+usage and I/O, and network throughput. `rusthud metrics [--json] [--watch]`
+prints the same system metrics from a terminal. The
 HUD is rendered on the CPU into a small RGBA canvas (`rusthud-overlay`) and
 shown as one blended, premultiplied quad, so the driver-facing code stays tiny.
 The `rusthud` CLI reads the ring and reports the same numbers from a terminal.
@@ -17,7 +21,11 @@ HUD options recognised so far (config file or `RUSTHUD_CONFIG=key,key=value`):
 `position=top-left|top-right|middle-left|middle-right|bottom-left|bottom-right|top-center|bottom-center`,
 `font_size=N`, `alpha=0..1`, `background_alpha=0..1`, `margin=px`,
 `hud_compact`, `font_file=/path.ttf`, `no_display`, `hud=0`, `preset=0` (hides
-the HUD), `frametime=0` (hides the graph). Config precedence:
+the HUD), `frametime=0` (hides the graph), and system metric flags `cpu_load`
+(or `cpu`), `cpu_temp`, `cpu_mhz`, `gpu_load` (or `gpu`), `gpu_temp`,
+`gpu_power`, `gpu_fan`, `gpu_clock`, `gpu_name`, `ram`, `swap`, `disk`,
+`io_read`/`io_write`, `network`, or `full` for the common set. System metrics
+are sampled once a second. Config precedence:
 `RUSTHUD_CONFIGFILE` → `~/.config/rusthud/rusthud.conf` → `RUSTHUD_CONFIG`
 (entries there win).
 
@@ -48,6 +56,7 @@ rusthud run -- mpv --vo=gpu --gpu-api=vulkan video.mkv
 rusthud stats                 # once, for the newest ring
 rusthud watch --interval 500  # keep printing
 rusthud stats --json          # machine-readable (for Omarchy Remote etc.)
+rusthud metrics               # CPU/GPU/RAM/disk/network once (--watch, --json)
 rusthud config ~/.config/rusthud/rusthud.conf   # parse and echo a config file
 ```
 
@@ -61,7 +70,8 @@ share `/run/user`). Files are `0600`, directories `0700`.
 | --- | --- |
 | `crates/core` | frame ring (seqlock shared memory), frame statistics (FPS, avg, 1%/0.1% low) |
 | `crates/config` | line-oriented config parser (`key` / `key=value`, comments, quoting) |
-| `crates/overlay` | software canvas (premultiplied RGBA), font rasteriser (ab_glyph), HUD layout + frametime graph |
+| `crates/metrics` | CPU/GPU/RAM/swap/disk/network/process collectors (proc, sysfs, `nvidia-smi`) with pure text parsers |
+| `crates/overlay` | software canvas (premultiplied RGBA), font rasteriser (ab_glyph), HUD layout + frametime graph + system lines |
 | `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer — present counter + HUD quad into the swapchain |
 | `crates/cli` | `rusthud` binary: `stats`, `watch`, `run`, `config`, `version` |
 

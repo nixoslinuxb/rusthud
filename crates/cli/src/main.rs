@@ -19,6 +19,7 @@ USAGE:
     rusthud stats [--pid PID] [--window SECONDS] [--json]
     rusthud watch [--pid PID] [--window SECONDS] [--interval MS] [--json]
     rusthud run [--] PROGRAM [ARGS...]
+    rusthud metrics [--json] [--watch] [--interval MS] [--pid PID]
     rusthud config FILE
     rusthud version
     rusthud help
@@ -29,6 +30,8 @@ watch   Repeat stats every --interval milliseconds (default 500) until killed.
 run     Start PROGRAM with RUSTHUD=1 so the installed Vulkan layer records its
         presents. OpenGL needs the shim wrapper (later phase); Vulkan games
         started from Steam pick the layer up from the environment too.
+metrics Print CPU/GPU/RAM/disk/network metrics once (or keep printing with
+        --watch); --json gives one object per line for other programs.
 config  Parse a rusthud config file and show what was understood.
 ";
 
@@ -46,6 +49,7 @@ fn main() {
         Some("stats") => cmd_stats(&args[1..]),
         Some("watch") => cmd_watch(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
+        Some("metrics") => cmd_metrics(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some(other) => {
             eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
@@ -249,6 +253,73 @@ fn cmd_run(args: &[String]) -> i32 {
             eprintln!("rusthud run: cannot start {command}: {error}");
             1
         }
+    }
+}
+
+fn cmd_metrics(args: &[String]) -> i32 {
+    let mut watch = false;
+    let mut json = false;
+    let mut interval_ms = 1000u64;
+    let mut pid: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--watch" => watch = true,
+            "--json" => json = true,
+            "--interval" => {
+                i += 1;
+                interval_ms = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1000).clamp(100, 10_000);
+            }
+            "--pid" => {
+                i += 1;
+                pid = args.get(i).and_then(|v| v.parse().ok());
+            }
+            other => {
+                eprintln!("rusthud metrics: unknown option {other:?}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let mut collector = rusthud_metrics::Collector::new();
+    // Prime the counters so the first printed sample already has percentages.
+    let _ = collector.sample(pid);
+    std::thread::sleep(Duration::from_millis(120));
+    loop {
+        let metrics = collector.sample(pid);
+        if json {
+            match serde_json::to_string(&metrics) {
+                Ok(line) => println!("{line}"),
+                Err(error) => {
+                    eprintln!("rusthud metrics: {error}");
+                    return 1;
+                }
+            }
+        } else {
+            println!(
+                "CPU {:>5.1}% {:>5.1}C {:.1}GHz load {:.2}  |  GPU {} {:>3.0}% {:>4.1}C {:.0}W fan {:.0}% {:.0}MHz  |  RAM {:>4.1}%  DISK {:>4.1}% R{:.1} W{:.1} MiB/s  |  NET {:.0}/{:.0} KiB/s",
+                metrics.cpu.percent,
+                metrics.cpu.temp.unwrap_or(0.0),
+                metrics.cpu.freq_mhz.unwrap_or(0.0) / 1000.0,
+                metrics.cpu.load[0],
+                if metrics.gpu.name.is_empty() { "GPU".to_string() } else { metrics.gpu.name.clone() },
+                metrics.gpu.percent.unwrap_or(0.0),
+                metrics.gpu.temp.unwrap_or(0.0),
+                metrics.gpu.power_w.unwrap_or(0.0),
+                metrics.gpu.fan_percent.unwrap_or(0.0),
+                metrics.gpu.core_clock_mhz.unwrap_or(0.0),
+                metrics.ram.percent,
+                metrics.disk.percent,
+                metrics.disk.read_mib_s,
+                metrics.disk.write_mib_s,
+                metrics.net.rx_kib_s,
+                metrics.net.tx_kib_s,
+            );
+        }
+        if !watch {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms));
     }
 }
 

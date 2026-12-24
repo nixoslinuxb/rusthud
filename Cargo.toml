@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/config", "crates/overlay", "crates/vk-layer", "crates/cli"]
+members = ["crates/core", "crates/config", "crates/metrics", "crates/overlay", "crates/vk-layer", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ serde_json = "1.0.157"
 rusthud-core = { path = "crates/core" }
 rusthud-config = { path = "crates/config" }
 rusthud-overlay = { path = "crates/overlay" }
+rusthud-metrics = { path = "crates/metrics" }
 
 [profile.release]
 opt-level = 3

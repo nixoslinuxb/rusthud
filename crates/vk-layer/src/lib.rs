@@ -23,6 +23,7 @@ use ash::vk::Handle;
 use rusthud_config::Config;
 use rusthud_core::{now_monotonic_ns, stats_from_frames, FrameStats, RingWriter};
 use rusthud_overlay::{place, HudFont, HudOptions, HudRenderer};
+use rusthud_metrics::Collector;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -279,8 +280,10 @@ struct SwapchainOverlay {
     fence: vk::Fence,
     upload: Option<Atlas>,
     last_draw_ns: u64,
+    last_metrics_ns: u64,
     frames: VecDeque<u64>,
     hud: HudRenderer,
+    collector: Collector,
 }
 
 struct Atlas {
@@ -760,8 +763,10 @@ unsafe fn build_overlay(
         fence: vk::Fence::null(),
         upload: None,
         last_draw_ns: 0,
+        last_metrics_ns: 0,
         frames: VecDeque::new(),
         hud: HudRenderer::new(options, font),
+        collector: Collector::new(),
     })
 }
 
@@ -987,6 +992,17 @@ unsafe fn draw_hud(
     let refresh = overlay.last_draw_ns == 0 || frame_ts_ns.saturating_sub(overlay.last_draw_ns) >= HUD_REFRESH_NS;
     let mut updated = false;
     let canvas_size = if refresh {
+        // System metrics once a second (nvidia-smi is not free); the own
+        // process stands in for the game until the window's pid is wired in.
+        if overlay.last_metrics_ns == 0 || frame_ts_ns.saturating_sub(overlay.last_metrics_ns) >= 1_000_000_000 {
+            overlay.last_metrics_ns = frame_ts_ns;
+            let options = overlay.hud.options.clone();
+            if options.has_system() {
+                let metrics = overlay.collector.sample(Some(std::process::id()));
+                let lines = HudRenderer::format_system_lines(&options, &metrics);
+                overlay.hud.set_system_lines(lines);
+            }
+        }
         let frames: Vec<u64> = overlay.frames.iter().copied().collect();
         let stats: Option<FrameStats> = stats_from_frames(&frames, 1.0);
         let canvas = overlay.hud.draw(stats.as_ref());

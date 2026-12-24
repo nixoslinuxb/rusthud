@@ -7,6 +7,7 @@
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use rusthud_config::Config;
 use rusthud_core::{stats_from_frames, FrameStats};
+use rusthud_metrics::Metrics;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -238,7 +239,9 @@ impl HudPosition {
     }
 }
 
-/// The options the phase-2 HUD understands; unknown keys are ignored.
+/// The options the HUD understands; unknown keys are ignored. Text-metric keys
+/// follow the well-known overlay config names (`cpu_temp`, `gpu_load`, `ram`,
+/// `gpu_clock`, ...) and `full` turns on the common set at once.
 #[derive(Debug, Clone)]
 pub struct HudOptions {
     pub enabled: bool,
@@ -251,6 +254,21 @@ pub struct HudOptions {
     pub margin: f32,
     pub graph: bool,
     pub compact: bool,
+    // System metrics (phase 3)
+    pub cpu_load: bool,
+    pub cpu_temp: bool,
+    pub cpu_mhz: bool,
+    pub gpu_load: bool,
+    pub gpu_temp: bool,
+    pub gpu_power: bool,
+    pub gpu_fan: bool,
+    pub gpu_clock: bool,
+    pub gpu_name: bool,
+    pub ram: bool,
+    pub swap: bool,
+    pub disk_io: bool,
+    pub disk_space: bool,
+    pub network: bool,
 }
 
 impl Default for HudOptions {
@@ -266,6 +284,20 @@ impl Default for HudOptions {
             margin: 8.0,
             graph: true,
             compact: false,
+            cpu_load: false,
+            cpu_temp: false,
+            cpu_mhz: false,
+            gpu_load: false,
+            gpu_temp: false,
+            gpu_power: false,
+            gpu_fan: false,
+            gpu_clock: false,
+            gpu_name: false,
+            ram: false,
+            swap: false,
+            disk_io: false,
+            disk_space: false,
+            network: false,
         }
     }
 }
@@ -294,7 +326,48 @@ impl HudOptions {
         }
         options.graph = !config.explicitly_false("frametime");
         options.compact = config.flag("hud_compact");
+        options.cpu_load = config.flag("cpu_load") || config.flag("cpu");
+        options.cpu_temp = config.flag("cpu_temp");
+        options.cpu_mhz = config.flag("cpu_mhz");
+        options.gpu_load = config.flag("gpu_load") || config.flag("gpu");
+        options.gpu_temp = config.flag("gpu_temp");
+        options.gpu_power = config.flag("gpu_power");
+        options.gpu_fan = config.flag("gpu_fan");
+        options.gpu_clock = config.flag("gpu_clock") || config.flag("gpu_mem_clock");
+        options.gpu_name = config.flag("gpu_name");
+        options.ram = config.flag("ram");
+        options.swap = config.flag("swap");
+        options.disk_io = config.flag("io_read") || config.flag("io_write");
+        options.disk_space = config.flag("disk");
+        options.network = config.flag("network");
+        if config.flag("full") || config.flag("system") {
+            let all = HudOptions {
+                cpu_load: true,
+                cpu_temp: true,
+                cpu_mhz: true,
+                gpu_load: true,
+                gpu_temp: true,
+                gpu_power: true,
+                gpu_fan: true,
+                gpu_clock: true,
+                ram: true,
+                disk_io: false,
+                disk_space: false,
+                network: false,
+                gpu_name: false,
+                swap: false,
+                ..options.clone()
+            };
+            return all;
+        }
         options
+    }
+
+    /// True when any system metric line should be drawn.
+    pub fn has_system(&self) -> bool {
+        self.cpu_load || self.cpu_temp || self.cpu_mhz || self.gpu_load || self.gpu_temp
+            || self.gpu_power || self.gpu_fan || self.gpu_clock || self.gpu_name || self.ram
+            || self.swap || self.disk_io || self.disk_space || self.network
     }
 }
 
@@ -309,7 +382,8 @@ pub struct HudRenderer {
     history: VecDeque<u64>,
     history_limit: usize,
     canvas: Option<Canvas>,
-    last_size: (f32, bool),
+    last_size: (f32, bool, Vec<String>),
+    system_lines: Vec<String>,
 }
 
 impl HudRenderer {
@@ -320,8 +394,137 @@ impl HudRenderer {
             history: VecDeque::new(),
             history_limit: 160,
             canvas: None,
-            last_size: (0.0, false),
+            last_size: (0.0, false, Vec::new()),
+            system_lines: Vec::new(),
         }
+    }
+
+    /// Formats the enabled system metrics into HUD lines (also used by the
+    /// daemon/tests). Lines with no data are left out.
+    pub fn format_system_lines(options: &HudOptions, metrics: &Metrics) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cpu = String::from("CPU");
+        let mut has_cpu = false;
+        if options.cpu_load {
+            cpu.push_str(&format!(" {:.0}%", metrics.cpu.percent));
+            has_cpu = true;
+        }
+        if options.cpu_mhz {
+            if let Some(mhz) = metrics.cpu.freq_mhz {
+                cpu.push_str(&format!(" {:.1}GHz", mhz / 1000.0));
+                has_cpu = true;
+            }
+        }
+        if options.cpu_temp {
+            if let Some(temp) = metrics.cpu.temp {
+                cpu.push_str(&format!(" {:.0}°C", temp));
+                has_cpu = true;
+            }
+        }
+        if options.cpu_load && !options.compact {
+            cpu.push_str(&format!("  load {:.2}", metrics.cpu.load[0]));
+        }
+        if has_cpu {
+            lines.push(cpu);
+        }
+        let mut gpu = String::from("GPU");
+        let mut has_gpu = false;
+        if options.gpu_name && !metrics.gpu.name.is_empty() {
+            gpu = format!("GPU {}", metrics.gpu.name);
+            has_gpu = true;
+        }
+        if options.gpu_load {
+            if let Some(pct) = metrics.gpu.percent {
+                gpu.push_str(&format!(" {:.0}%", pct));
+                has_gpu = true;
+            }
+        }
+        if options.gpu_temp {
+            if let Some(temp) = metrics.gpu.temp {
+                gpu.push_str(&format!(" {:.0}°C", temp));
+                has_gpu = true;
+            }
+        }
+        if options.gpu_power {
+            if let Some(power) = metrics.gpu.power_w {
+                gpu.push_str(&format!(" {:.0}W", power));
+                has_gpu = true;
+            }
+        }
+        if options.gpu_fan {
+            if let Some(fan) = metrics.gpu.fan_percent {
+                gpu.push_str(&format!(" fan {:.0}%", fan));
+                has_gpu = true;
+            }
+        }
+        if options.gpu_clock {
+            if let Some(clock) = metrics.gpu.core_clock_mhz {
+                gpu.push_str(&format!(" {:.0}MHz", clock));
+                has_gpu = true;
+            }
+            if !options.compact {
+                if let Some(mem) = metrics.gpu.mem_clock_mhz {
+                    gpu.push_str(&format!("/{:.0}", mem));
+                }
+                if let (Some(used), Some(total)) = (metrics.gpu.vram_used_mb, metrics.gpu.vram_total_mb) {
+                    gpu.push_str(&format!(" vram {:.1}/{:.1}G", used / 1024.0, total / 1024.0));
+                }
+            }
+        } else if options.gpu_load && !options.compact {
+            if let (Some(used), Some(total)) = (metrics.gpu.vram_used_mb, metrics.gpu.vram_total_mb) {
+                gpu.push_str(&format!("  vram {:.1}/{:.1}G", used / 1024.0, total / 1024.0));
+            }
+        }
+        if has_gpu {
+            lines.push(gpu);
+        }
+        let mut mem = String::from("RAM");
+        let mut has_mem = false;
+        if options.ram {
+            mem.push_str(&format!(
+                " {:.0}% {:.1}/{:.1}G",
+                metrics.ram.percent,
+                metrics.ram.used_mb / 1024.0,
+                metrics.ram.total_mb / 1024.0
+            ));
+            has_mem = true;
+        }
+        if options.swap && metrics.ram.swap_total_mb > 0.0 {
+            mem.push_str(&format!("  SWAP {:.0}%", metrics.ram.swap_percent));
+            has_mem = true;
+        }
+        if options.disk_space {
+            mem.push_str(&format!("  DISK {:.0}%", metrics.disk.percent));
+            has_mem = true;
+        }
+        if has_mem {
+            lines.push(mem);
+        }
+        let mut io = String::new();
+        if options.disk_io {
+            io.push_str(&format!(
+                "IO R {:.1} W {:.1} MiB/s",
+                metrics.disk.read_mib_s, metrics.disk.write_mib_s
+            ));
+        }
+        if options.network {
+            if !io.is_empty() {
+                io.push_str("  ");
+            }
+            io.push_str(&format!(
+                "NET ↓ {:.0} ↑ {:.0} KiB/s",
+                metrics.net.rx_kib_s, metrics.net.tx_kib_s
+            ));
+        }
+        if !io.is_empty() {
+            lines.push(io);
+        }
+        lines
+    }
+
+    /// Updates the system metric lines shown under the frame statistics.
+    pub fn set_system_lines(&mut self, lines: Vec<String>) {
+        self.system_lines = lines;
     }
 
     /// Adds one present timestamp and returns the stats over the last second.
@@ -348,20 +551,33 @@ impl HudRenderer {
             .map(|f| f.line_height(size))
             .unwrap_or(size * 1.3);
         let pad = (size * 0.5).round();
-        let text_lines = if self.options.compact { 1.0 } else { 2.0 };
-        let height = (pad * 2.0 + line_height * text_lines + graph_height + 4.0).ceil() as u32;
-        // Width: enough for the two lines at the configured size, measured
-        // for a representative sample so it does not jump every frame.
+        let text_lines: f32 = if self.options.compact { 1.0 } else { 2.0 };
+        let system_lines = self.system_lines.clone();
+        let system_count = system_lines.len() as f32;
+        let height = (pad * 2.0
+            + line_height * (text_lines + system_count)
+            + graph_height
+            + 4.0)
+            .ceil() as u32;
+        // Width: enough for the lines at the configured size, measured for
+        // representative samples so it does not jump every frame.
         let sample = if self.options.compact {
             "FPS 100.0  1% 99.9".to_string()
         } else {
             "FPS 100.0  avg 100.0  1% 99.9".to_string()
         };
-        let text_width = self
+        let mut text_width = self
             .font
             .as_ref()
             .map(|f| f.text_width(&sample, size))
             .unwrap_or(size * 24.0);
+        if let Some(font) = &self.font {
+            for line in &system_lines {
+                text_width = text_width.max(font.text_width(line, size * 0.85));
+            }
+        } else {
+            text_width = text_width.max(size * 24.0);
+        }
         let width = (text_width + pad * 2.0).ceil() as u32;
         let width = width.max(120);
 
@@ -369,9 +585,9 @@ impl HudRenderer {
             Some(canvas) => canvas.width != width || canvas.height != height,
             None => true,
         };
-        if need_new || self.last_size != (size, self.options.compact) {
+        if need_new || self.last_size != (size, self.options.compact, system_lines.clone()) {
             self.canvas = Some(Canvas::new(width, height));
-            self.last_size = (size, self.options.compact);
+            self.last_size = (size, self.options.compact, system_lines.clone());
         }
         let canvas = self.canvas.as_mut().expect("canvas exists");
         let alpha = self.options.alpha;
@@ -411,8 +627,17 @@ impl HudRenderer {
             canvas.fill_rect(pad, pad, bar, line_height * 0.6, accent_color);
         }
 
+        // System metric lines under the frame statistics.
+        if let Some(font) = &self.font {
+            let mut baseline = baseline1 + if self.options.compact { line_height } else { line_height * 2.0 };
+            for line in &system_lines {
+                font.draw_text(canvas, line, pad, baseline, size * 0.85, text_color);
+                baseline += line_height;
+            }
+        }
+
         if self.options.graph && graph_height > 0.0 {
-            let graph_top = pad * 2.0 + line_height * text_lines + 2.0;
+            let graph_top = pad * 2.0 + line_height * (text_lines + system_count) + 2.0;
             let graph_left = pad;
             let graph_right = width as f32 - pad;
             let graph_bottom = graph_top + graph_height - 2.0;
@@ -557,6 +782,50 @@ mod tests {
         assert!(canvas.height > 20);
         // Background was filled with something non-transparent.
         assert!(canvas.pixels.chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn system_lines_from_metrics() {
+        use rusthud_metrics::*;
+        let metrics = Metrics {
+            cpu: CpuMetrics { percent: 12.4, per_core: vec![10.0], temp: Some(57.4), freq_mhz: Some(3900.0), load: [0.5, 0.4, 0.3] },
+            gpu: GpuMetrics { name: "RTX 3070".into(), percent: Some(47.0), temp: Some(32.0),
+                vram_used_mb: Some(719.0), vram_total_mb: Some(8192.0), power_w: Some(21.95),
+                power_limit_w: Some(220.0), fan_percent: Some(35.0), core_clock_mhz: Some(300.0),
+                mem_clock_mhz: Some(405.0) },
+            ram: MemoryMetrics { total_mb: 31942.0, used_mb: 6400.0, percent: 20.0, swap_total_mb: 0.0, swap_used_mb: 0.0, swap_percent: 0.0 },
+            disk: DiskMetrics { percent: 55.0, used_gb: 900.0, total_gb: 1800.0, temp: Some(41.0), read_mib_s: 1.5, write_mib_s: 0.5 },
+            net: NetMetrics { rx_kib_s: 120.0, tx_kib_s: 8.0 },
+            process: None,
+            fps: None,
+        };
+        let config = Config::parse("cpu_load\ncpu_temp\ncpu_mhz\ngpu_load\ngpu_temp\ngpu_power\ngpu_fan\ngpu_clock\nram\ndisk\nnetwork\n").unwrap();
+        let options = HudOptions::from_config(&config);
+        let lines = HudRenderer::format_system_lines(&options, &metrics);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("CPU 12% 3.9GHz 57°C"), "{}", lines[0]);
+        assert!(lines[1].starts_with("GPU 47% 32°C 22W fan 35% 300MHz"), "{}", lines[1]);
+        assert!(lines[2].starts_with("RAM 20% 6.2/31.2G"), "{}", lines[2]);
+        assert!(lines[2].contains("DISK 55%") && lines[3].contains("NET"), "{} / {}", lines[2], lines[3]);
+        // Disabled options produce no lines.
+        let empty = HudRenderer::format_system_lines(&HudOptions::default(), &metrics);
+        assert!(empty.is_empty(), "{empty:?}");
+        // `full` enables the common set.
+        let full = HudOptions::from_config(&Config::parse("full\n").unwrap());
+        assert!(full.has_system() && full.cpu_load && full.gpu_load && full.ram && full.gpu_clock);
+    }
+
+    #[test]
+    fn hud_draws_system_lines_and_grows() {
+        let Some(font) = test_font() else {
+            return;
+        };
+        let options = HudOptions::from_config(&Config::parse("full\n").unwrap());
+        let mut hud = HudRenderer::new(options, Some(font));
+        let height_before = hud.draw(None).height;
+        hud.set_system_lines(vec!["CPU 12% 3.9GHz 57°C".into(), "GPU 47% 32°C 22W".into()]);
+        let canvas = hud.draw(None);
+        assert!(canvas.height >= height_before + 20, "{} vs {}", canvas.height, height_before);
     }
 
     #[test]
