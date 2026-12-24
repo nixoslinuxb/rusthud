@@ -1,0 +1,22 @@
+{
+    "file_format_version": "1.0.0",
+    "layer": {
+        "name": "VK_LAYER_RUSTHUD_frame_counter",
+        "type": "GLOBAL",
+        "library_path": "@LIB@",
+        "api_version": "1.4.363",
+        "implementation_version": "1",
+        "description": "rusthud frame counter (hidden measurement layer)",
+        "functions": {
+            "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        },
+        "enable_environment": {
+            "RUSTHUD": "1"
+        },
+        "disable_environment": {
+            "RUSTHUD_DISABLE": "1"
+        }
+    }
+}

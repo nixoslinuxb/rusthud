@@ -1,0 +1,63 @@
+# rusthud — full MangoHud-equivalent, in Rust
+
+Goal: replace MangoHud with a Rust implementation covering its complete
+player-facing feature set: overlay drawing, all metrics, FPS limit, vsync /
+present mode, presets, keybinds, CSV logging, control socket, 32/64-bit,
+Proton/Wine.
+
+## Workspace
+
+```
+crates/core       frame-time ring (seqlock shm), stats (FPS, 1%/0.1% low), config-independent maths   [done]
+crates/config     config parser/model shared by HUD, logging, limits                                   [done: parser]
+crates/vk-layer   cdylib: Vulkan implicit layer, present hook                                          [done: counting]
+crates/gl-shim    cdylib: LD_PRELOAD EGL/GLX/OpenGL hook                                               [phase 5]
+crates/overlay    draw list, font rasteriser (ab_glyph), atlas, text, lines/bars/histogram            [phase 2]
+crates/metrics    CPU/GPU(NVML+sysfs)/RAM/swap/disk/net/battery/game-process collectors              [phase 3]
+crates/ipc        control socket protocol + rusthud-ctl                                                [phase 4]
+crates/daemon     rusthudd: central metrics/ring aggregator (also feeds Omarchy Remote)               [phase 3]
+bin/rusthud       CLI/shim launcher: `rusthud run`, `rusthud stats`, `rusthud-ctl`, `rusthud-plot`     [started]
+data/             example config, implicit-layer JSON, presets                                         [started]
+```
+
+## Phases
+
+| Phase | Content | Output | Est. |
+| --- | --- | --- | --- |
+| 0 | workspace, CI, core ring/stats + tests, config parser | `cargo test` green | 3–4 d (done) |
+| 1 | Vulkan layer: negotiate + present hook + shm ring; `rusthud run`; FPS via CLI | FPS for Vulkan apps (vkcube/mpv/Proton) | 4–6 d (done) |
+| 2 | Overlay (Vulkan): draw list, font rasteriser/atlas, text, lines/bars/histogram, background/border/rounding, position/alpha/scale | visible HUD: FPS, frametime graph | 1.5–2 wk |
+| 3 | metrics crate: CPU/cores/MHz/temp, RAM/swap, disk/net, NVML GPU (fan/power/clock/throttle), game process, battery/gamepad, MPRIS; `rusthudd` socket | all base metrics in HUD | 1 wk |
+| 4 | config precedence, presets 0–4 + presets.conf, toggle keys, reload; evdev keys; `rusthud-ctl` | compatible config, full HUD control | 5–6 d |
+| 5 | OpenGL/EGL/GLX shim, GL overlay drawing, i686 build, `--dlsym` | OpenGL games and 32-bit | 1–1.5 wk |
+| 6 | FPS limit + vsync: present mode override, early/late wait, limit list + cycling, `gl_vsync` | limit and vsync working | 4–6 d |
+| 7 | CSV logging (interval/duration/autostart/versioning), summary percentiles, `rusthud-plot` | benchmark CSV + SVG | 3–4 d |
+| 8 | remaining metrics/options: `exec=`, `custom_text`, multi-GPU, `full`, `hud_compact`, `horizontal`, glyph ranges, `temp_fahrenheit`, `time`, `version`, blacklist | ≥95% of MangoHud options | 1 wk |
+| 9 | packaging (PKGBUILD/AUR), release x86_64 + i686, Steam/Proton/Heroic test matrix, README/troubleshooting | 0.8→1.0 candidate | 1–1.5 wk |
+| 10 | HDR/10-bit notes, EAC/BattlEye notes, gamescope note, performance profile, long play tests | **v1.0** | 1 wk |
+
+## Option compatibility
+
+- Same config shape as MangoHud.conf: `fps`, `frametime`, `cpu_temp`,
+  `gpu_temp`, `position=top-right`, `font_size=24`, `preset=3`,
+  `fps_limit=60`, `vsync`, `gl_vsync`, `vulkan_present_mode=...`,
+  `output_folder=...`, `log_interval=...`, `custom_text=...`, `exec=...`,
+  `blacklist=...`, `temp_fahrenheit`, `time`, `version`, `full`, ...
+- Activation: `RUSTHUD=1` (env), `RUSTHUD_CONFIG` / `RUSTHUD_CONFIGFILE` /
+  `RUSTHUD_PRESETSFILE` / `RUSTHUD_DISABLE=1`; wrapper `rusthud %command%`
+  for OpenGL.
+- Config precedence: env → `~/.config/rusthud/wine-<app>.conf` →
+  `~/.config/rusthud/<app>.conf` → `~/.config/rusthud/rusthud.conf` →
+  `/usr/share/rusthud/rusthud.conf`.
+
+## Safety / performance
+
+- Fail-open hooks; `catch_unwind` on the present path; no allocation/locking
+  in hot paths; shared-memory files 0600 in 0700 dirs; size/version checks;
+  anti-cheat note + blacklist + `RUSTHUD=0` off switch.
+
+## Not in scope for v1.0
+
+- FlightlessMango.com upload (third-party service)
+- gamescope `mangoapp` equivalent (optional `rusthud-app` later)
+- GOverlay compatibility (own CLI/TUI)
