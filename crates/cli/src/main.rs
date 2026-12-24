@@ -20,7 +20,8 @@ USAGE:
     rusthud watch [--pid PID] [--window SECONDS] [--interval MS] [--json]
     rusthud run [--] PROGRAM [ARGS...]
     rusthud metrics [--json] [--watch] [--interval MS] [--pid PID]
-    rusthud config FILE
+    rusthud ctl [--pid PID] [--socket FILE] COMMAND [ARGS...]
+    rusthud config [--layered] [FILE]
     rusthud version
     rusthud help
 
@@ -32,6 +33,8 @@ run     Start PROGRAM with RUSTHUD=1 so the installed Vulkan layer records its
         started from Steam pick the layer up from the environment too.
 metrics Print CPU/GPU/RAM/disk/network metrics once (or keep printing with
         --watch); --json gives one object per line for other programs.
+ctl     Talk to a running game's control socket: status, hud on|off|toggle,
+        preset 0-4, next, prev, position <place>, reload.
 config  Parse a rusthud config file and show what was understood.
 ";
 
@@ -50,6 +53,7 @@ fn main() {
         Some("watch") => cmd_watch(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("metrics") => cmd_metrics(&args[1..]),
+        Some("ctl") => cmd_ctl(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some(other) => {
             eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
@@ -323,14 +327,121 @@ fn cmd_metrics(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_ctl(args: &[String]) -> i32 {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut pid: Option<u32> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid" => {
+                i += 1;
+                pid = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--socket" => {
+                i += 1;
+                socket = args.get(i).map(PathBuf::from);
+            }
+            other => words.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let command = if words.is_empty() { "status".to_string() } else { words.join(" ") };
+    let candidates: Vec<PathBuf> = match (&socket, pid) {
+        (Some(path), _) => vec![path.clone()],
+        (None, Some(pid)) => rusthud_core::runtime_dirs()
+            .into_iter()
+            .map(|d| d.join(format!("control-{pid}.sock")))
+            .collect(),
+        (None, None) => {
+            let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            for dir in rusthud_core::runtime_dirs() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with("control-") && name.ends_with(".sock") {
+                            if let Ok(meta) = entry.metadata() {
+                                if let Ok(modified) = meta.modified() {
+                                    found.push((modified, entry.path()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            found.sort_by(|a, b| b.0.cmp(&a.0));
+            found.into_iter().map(|(_, path)| path).collect()
+        }
+    };
+    for path in candidates {
+        let Ok(mut stream) = UnixStream::connect(&path) else {
+            continue;
+        };
+        if stream.write_all(format!("{command}\n").as_bytes()).is_err() {
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut reply = String::new();
+        let mut reader = BufReader::new(&stream);
+        let _ = reader.read_line(&mut reply);
+        let reply = reply.trim();
+        if let Some(rest) = reply.strip_prefix("ok ") {
+            println!("{rest}");
+            return 0;
+        }
+        if let Some(error) = reply.strip_prefix("error: ") {
+            eprintln!("rusthud ctl: {error}");
+            return 1;
+        }
+        eprintln!("rusthud ctl: no reply from {}", path.display());
+        return 1;
+    }
+    eprintln!("rusthud ctl: no running rusthud process (is the game started with RUSTHUD=1?)");
+    1
+}
+
 fn cmd_config(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--layered") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let share = std::env::var_os("XDG_DATA_DIRS")
+            .and_then(|v| v.to_string_lossy().split(':').next().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/usr/share"));
+        let app = std::env::var("RUSTHUD_APP").ok().or_else(|| {
+            std::fs::read_to_string("/proc/self/comm")
+                .ok()
+                .map(|s| s.trim().to_string())
+        });
+        let env_config = std::env::var("RUSTHUD_CONFIG").ok();
+        let env_file = std::env::var_os("RUSTHUD_CONFIGFILE").map(PathBuf::from);
+        let (config, errors) = rusthud_config::load_layered(
+            &home,
+            &share,
+            app.as_deref(),
+            env_config.as_deref(),
+            env_file.as_deref(),
+        );
+        for error in &errors {
+            eprintln!("rusthud config: {error}");
+        }
+        for (key, value) in config.iter() {
+            match value {
+                Some(v) => println!("{key} = {v}"),
+                None => println!("{key}"),
+            }
+        }
+        return if errors.is_empty() { 0 } else { 1 };
+    }
     let file = match args {
         [first, second] if first == "check" => Some(second.as_str()),
         [first] => Some(first.as_str()),
         _ => None,
     };
     let Some(file) = file else {
-        eprintln!("rusthud config: usage: rusthud config FILE");
+        eprintln!("rusthud config: usage: rusthud config FILE | rusthud config --layered");
         return 2;
     };
     let text = match std::fs::read_to_string(file) {

@@ -18,16 +18,28 @@ shown as one blended, premultiplied quad, so the driver-facing code stays tiny.
 The `rusthud` CLI reads the ring and reports the same numbers from a terminal.
 
 HUD options recognised so far (config file or `RUSTHUD_CONFIG=key,key=value`):
-`position=top-left|top-right|middle-left|middle-right|bottom-left|bottom-right|top-center|bottom-center`,
+`preset=0..4` (0 off, 1 FPS only, 2 FPS + frametime graph, 3 extended with
+CPU/GPU/RAM, 4 detailed), `position=top-left|top-right|middle-left|middle-right|bottom-left|bottom-right|top-center|bottom-center`,
 `font_size=N`, `alpha=0..1`, `background_alpha=0..1`, `margin=px`,
-`hud_compact`, `font_file=/path.ttf`, `no_display`, `hud=0`, `preset=0` (hides
-the HUD), `frametime=0` (hides the graph), and system metric flags `cpu_load`
+`hud_compact`, `font_file=/path.ttf`, `no_display`, `hud=0`,
+`frametime=0` (hides the graph), and system metric flags `cpu_load`
 (or `cpu`), `cpu_temp`, `cpu_mhz`, `gpu_load` (or `gpu`), `gpu_temp`,
 `gpu_power`, `gpu_fan`, `gpu_clock`, `gpu_name`, `ram`, `swap`, `disk`,
-`io_read`/`io_write`, `network`, or `full` for the common set. System metrics
-are sampled once a second. Config precedence:
-`RUSTHUD_CONFIGFILE` → `~/.config/rusthud/rusthud.conf` → `RUSTHUD_CONFIG`
-(entries there win).
+`io_read`/`io_write`, `network`, or `full` for the common set — explicit keys
+override the preset, `key=0` turns a metric off. System metrics are sampled
+once a second.
+
+Config precedence (later wins, missing files skipped, a broken file is reported
+and ignored): `/usr/share/rusthud/rusthud.conf` → `~/.config/rusthud/rusthud.conf`
+→ `~/.config/rusthud/wine-<app>.conf` → `~/.config/rusthud/<app>.conf` →
+`RUSTHUD_CONFIG` → `RUSTHUD_CONFIGFILE`. `rusthud config --layered` prints the
+merged result for a process.
+
+While a game runs, `rusthud ctl` talks to its control socket
+(`$XDG_RUNTIME_DIR/rusthud/control-<pid>.sock`, last-used process when `--pid` is
+omitted): `rusthud ctl status`, `hud on|off|toggle`, `preset 0-4`, `next`,
+`prev`, `position bottom-right`, `reload`. Preset changes keep the configured
+position/size/style.
 
 ## Build and install (per user, no root)
 

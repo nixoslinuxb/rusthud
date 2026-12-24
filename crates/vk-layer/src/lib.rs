@@ -284,6 +284,8 @@ struct SwapchainOverlay {
     frames: VecDeque<u64>,
     hud: HudRenderer,
     collector: Collector,
+    control: Arc<Mutex<Control>>,
+    control_version: u64,
 }
 
 struct Atlas {
@@ -298,6 +300,11 @@ struct Atlas {
     layout_known: bool,
 }
 
+struct HudHandle {
+    control: Arc<Mutex<Control>>,
+    font: Option<HudFont>,
+}
+
 #[derive(Default)]
 struct LayerState {
     instance_gipa: Option<vk::PFN_vkGetInstanceProcAddr>,
@@ -306,7 +313,7 @@ struct LayerState {
     queues: HashMap<u64, (u64, u32)>, // VkQueue raw -> (VkDevice raw, family index)
     swapchains: HashMap<u64, SwapchainOverlay>,
     fallback_present: Option<vk::PFN_vkQueuePresentKHR>,
-    hud_config: Option<(HudOptions, Option<HudFont>)>,
+    hud: Option<HudHandle>,
 }
 
 fn layer_state() -> &'static Mutex<LayerState> {
@@ -325,32 +332,98 @@ fn log(message: &str) {
     }
 }
 
-/// Reads the HUD options and font once per process. `RUSTHUD_CONFIG` is a
-/// comma-separated list like the other overlay's config variable; a file at
-/// `RUSTHUD_CONFIGFILE` (or `~/.config/rusthud/rusthud.conf`) provides the
-/// defaults when the environment does not set a key.
-fn load_hud_config() -> (HudOptions, Option<HudFont>) {
-    let mut config = Config::empty();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let file = std::env::var_os("RUSTHUD_CONFIGFILE")
-        .map(std::path::PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".config/rusthud/rusthud.conf")));
-    if let Some(path) = file {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(parsed) = Config::parse(&text) {
-                config = parsed;
-            }
+/// Live HUD state shared between the present path and the control socket.
+pub struct Control {
+    /// Bumped on every change so swapchains notice and re-read the options.
+    pub version: u64,
+    /// What the user toggled with the control socket; `None` follows config.
+    pub visible: bool,
+    pub preset: i64,
+    /// Position/size/style from the config file, kept across presets.
+    pub style: HudOptions,
+    pub options: HudOptions,
+}
+
+impl Control {
+    fn from_options(options: HudOptions, preset: i64) -> Self {
+        let mut style = options.clone();
+        style.enabled = true;
+        style.cpu_load = false;
+        style.cpu_temp = false;
+        style.cpu_mhz = false;
+        style.gpu_load = false;
+        style.gpu_temp = false;
+        style.gpu_power = false;
+        style.gpu_fan = false;
+        style.gpu_clock = false;
+        style.gpu_name = false;
+        style.ram = false;
+        style.swap = false;
+        style.disk_io = false;
+        style.disk_space = false;
+        style.network = false;
+        Self {
+            version: 1,
+            visible: options.enabled,
+            preset,
+            style,
+            options,
         }
     }
-    if let Ok(env_config) = std::env::var("RUSTHUD_CONFIG") {
-        let list = env_config.replace(',', "\n");
-        if let Ok(parsed) = Config::parse(&list) {
-            for (key, value) in parsed.iter() {
-                config.set(key, value);
-            }
-        }
+
+    fn apply_preset(&mut self, preset: i64) {
+        let preset = preset.clamp(0, 4);
+        let mut next = self.style.clone();
+        rusthud_overlay::apply_preset(&mut next, preset);
+        // Keep the visibility the user toggled holding.
+        next.enabled = true;
+        self.preset = preset;
+        self.options = next;
+        self.version += 1;
+    }
+
+    fn reload(&mut self, options: HudOptions, preset: i64) {
+        let visible_was = self.visible;
+        let enabled = options.enabled;
+        let mut next = Control::from_options(options, preset);
+        next.visible = visible_was && enabled;
+        next.version = self.version + 1;
+        *self = next;
+    }
+
+    fn status(&self) -> String {
+        format!(
+            "visible={} preset={} position={:?} font_size={} enabled={} version={}",
+            if self.visible { 1 } else { 0 },
+            self.preset,
+            self.options.position,
+            self.options.font_size,
+            if self.options.enabled { 1 } else { 0 },
+            self.version,
+        )
+    }
+}
+
+fn control_cell() -> &'static Mutex<Option<Arc<Mutex<Control>>>> {
+    static CELL: OnceLock<Mutex<Option<Arc<Mutex<Control>>>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+/// The process's control block, loaded (and the control socket started) the
+/// first time any swapchain is created.
+fn control_for_process() -> (Arc<Mutex<Control>>, Option<HudFont>) {
+    static FONT: OnceLock<Option<HudFont>> = OnceLock::new();
+    let mut cell = control_cell().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(control) = cell.as_ref() {
+        let font = FONT.get().cloned().flatten();
+        return (control.clone(), font);
+    }
+    let (config, errors) = load_layered_config();
+    for error in &errors {
+        log(&format!("config: {error}"));
     }
     let options = HudOptions::from_config(&config);
+    let preset = config.integer("preset").unwrap_or(2).clamp(0, 4);
     let font = match HudFont::discover(&config) {
         Some((font, path)) => {
             log(&format!("HUD font: {}", path.display()));
@@ -361,7 +434,175 @@ fn load_hud_config() -> (HudOptions, Option<HudFont>) {
             None
         }
     };
-    (options, font)
+    let _ = FONT.set(font.clone());
+    let control = Arc::new(Mutex::new(Control::from_options(options, preset)));
+    *cell = Some(control.clone());
+    drop(cell);
+    start_control_socket(control.clone());
+    (control, font)
+}
+
+fn app_name() -> Option<String> {
+    if let Ok(comm) = std::fs::read_to_string("/proc/self/comm") {
+        let name = comm.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+}
+
+fn load_layered_config() -> (Config, Vec<String>) {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let share = std::env::var_os("XDG_DATA_DIRS")
+        .and_then(|v| v.to_string_lossy().split(':').next().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("/usr/share"));
+    let env_config = std::env::var("RUSTHUD_CONFIG").ok();
+    let env_file = std::env::var_os("RUSTHUD_CONFIGFILE").map(std::path::PathBuf::from);
+    let app = app_name();
+    rusthud_config::load_layered(
+        &home,
+        &share,
+        app.as_deref(),
+        env_config.as_deref(),
+        env_file.as_deref(),
+    )
+}
+
+/// Serves simple text commands on a per-process Unix socket so `rusthud-ctl`
+/// can toggle the HUD, switch presets or reload the config while playing.
+/// The socket is disposable: when the process exits it becomes stale and
+/// `rusthud-ctl` ignores sockets it cannot connect to.
+fn start_control_socket(control: Arc<Mutex<Control>>) {
+    let Some(dir) = rusthud_core::runtime_dirs().into_iter().next() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("control-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = match std::os::unix::net::UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            log(&format!("cannot listen on {}: {error}", path.display()));
+            return;
+        }
+    };
+    let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    // Remove stale sockets of dead processes in the same directory, so
+    // `rusthud-ctl` without --pid always finds the live one quickly.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name.strip_prefix("control-") {
+                if let Some(pid_text) = rest.strip_suffix(".sock") {
+                    if let Ok(pid) = pid_text.parse::<i32>() {
+                        if pid != std::process::id() as i32
+                            && unsafe { libc::kill(pid, 0) } != 0
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::thread::Builder::new()
+        .name("rusthud-ctl".into())
+        .spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let reply = handle_control_command(&control, line.trim());
+                let _ = writeln!(stream, "{reply}");
+                let _ = stream.flush();
+            }
+        })
+        .ok();
+}
+
+fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.is_empty() {
+        return "error: empty command".into();
+    }
+    let Ok(mut control) = control.lock() else {
+        return "error: control locked".into();
+    };
+    match (words[0], words.get(1).copied()) {
+        ("status", _) => format!("ok {}", control.status()),
+        ("hud", Some("on")) => {
+            control.visible = true;
+            control.options.enabled = true;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("hud", Some("off")) => {
+            control.visible = false;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("hud", Some("toggle")) => {
+            control.visible = !control.visible;
+            if control.visible {
+                control.options.enabled = true;
+            }
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("preset", Some(value)) => match value.parse::<i64>() {
+            Ok(n) if (0..=4).contains(&n) => {
+                control.apply_preset(n);
+                format!("ok {}", control.status())
+            }
+            _ => "error: preset must be 0-4".into(),
+        },
+        ("preset", None) => format!("ok {}", control.status()),
+        ("next", _) | ("next_preset", _) => {
+            let next = (control.preset + 1).rem_euclid(5);
+            control.apply_preset(next);
+            format!("ok {}", control.status())
+        }
+        ("prev", _) | ("prev_preset", _) => {
+            let prev = (control.preset - 1).rem_euclid(5);
+            control.apply_preset(prev);
+            format!("ok {}", control.status())
+        }
+        ("position", Some(value)) => {
+            control.options.position = rusthud_overlay::HudPosition::parse(Some(value));
+            control.style.position = control.options.position;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("reload", _) => {
+            let (config, errors) = load_layered_config();
+            let options = HudOptions::from_config(&config);
+            let preset = config.integer("preset").unwrap_or(2).clamp(0, 4);
+            control.reload(options, preset);
+            if errors.is_empty() {
+                format!("ok {}", control.status())
+            } else {
+                format!("ok {} (config errors: {})", control.status(), errors.join("; "))
+            }
+        }
+        _ => format!("error: unknown command {line:?} (try: status, hud on|off|toggle, preset 0-4, next, prev, position <pos>, reload)"),
+    }
 }
 
 // --- frame recording -----------------------------------------------------------
@@ -459,6 +700,7 @@ unsafe fn build_overlay(
     queue_family: u32,
     options: HudOptions,
     font: Option<HudFont>,
+    control: Arc<Mutex<Control>>,
 ) -> Option<SwapchainOverlay> {
     let fns = state.fns.as_ref()?;
     let dev = device;
@@ -767,6 +1009,8 @@ unsafe fn build_overlay(
         frames: VecDeque::new(),
         hud: HudRenderer::new(options, font),
         collector: Collector::new(),
+        control,
+        control_version: 0,
     })
 }
 
@@ -979,6 +1223,20 @@ unsafe fn draw_hud(
     };
     if image_index as usize >= overlay.framebuffers.len() {
         return false;
+    }
+    // Pick up control changes (toggle, preset, position, reload).
+    {
+        let control = overlay.control.lock().unwrap_or_else(|p| p.into_inner());
+        if control.version != overlay.control_version {
+            overlay.control_version = control.version;
+            overlay.hud.options = control.options.clone();
+            overlay.hud.set_system_lines(Vec::new());
+            overlay.last_draw_ns = 0;
+            overlay.last_metrics_ns = 0;
+        }
+        if !control.visible || !control.options.enabled {
+            return false;
+        }
     }
 
     // Refresh the canvas at most every HUD_REFRESH_NS; between refreshes the
@@ -1424,27 +1682,31 @@ unsafe extern "system" fn rusthud_create_swapchain(
         return result;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // HUD options and font are loaded the first time a swapchain appears.
-        let (options, font, device_state) = match layer_state().lock() {
+        // HUD control and font are loaded the first time a swapchain appears;
+        // the overlay itself is built even when the HUD starts hidden, so a
+        // later `rusthud-ctl hud on` works without recreating the swapchain.
+        let (control, font, device_state) = match layer_state().lock() {
             Ok(mut state) => {
-                if state.hud_config.is_none() {
-                    state.hud_config = Some(load_hud_config());
+                if state.hud.is_none() {
+                    let (control, font) = control_for_process();
+                    state.hud = Some(HudHandle { control, font });
                 }
-                let options = match &state.hud_config {
-                    Some((options, font)) => (options.clone(), font.clone()),
+                let handle = match &state.hud {
+                    Some(handle) => handle,
                     None => return,
                 };
                 let dev_state = match state.devices.get(&device.as_raw()) {
                     Some(d) => d.clone(),
                     None => return,
                 };
-                (options.0, options.1, dev_state)
+                (handle.control.clone(), handle.font.clone(), dev_state)
             }
             Err(_) => return,
         };
-        if !options.enabled || device_state.fns.is_none() {
+        if device_state.fns.is_none() {
             return;
         }
+        let options = control.lock().unwrap_or_else(|p| p.into_inner()).options.clone();
         // The real family is settled at the first present (see draw_hud); keep
         // the first queue of this device as a hint only.
         let family = match layer_state().lock() {
@@ -1462,7 +1724,7 @@ unsafe extern "system" fn rusthud_create_swapchain(
             log("vkGetSwapchainImagesKHR is unavailable");
             return;
         };
-        let overlay = build_overlay(device, &device_state, *swapchain, get_images, format, extent, family, options, font);
+        let overlay = build_overlay(device, &device_state, *swapchain, get_images, format, extent, family, options, font, control);
         match overlay {
             Some(overlay) => {
                 if let Ok(mut state) = layer_state().lock() {

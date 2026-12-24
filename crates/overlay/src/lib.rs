@@ -302,13 +302,73 @@ impl Default for HudOptions {
     }
 }
 
+/// Presets 0-4, from off to everything:
+/// 0 off, 1 FPS only (compact), 2 FPS + frametime graph, 3 extended
+/// (graph + CPU/GPU/RAM core metrics), 4 detailed (all metric groups on).
+pub fn apply_preset(options: &mut HudOptions, preset: i64) {
+    options.compact = false;
+    options.graph = true;
+    options.cpu_load = false;
+    options.cpu_temp = false;
+    options.cpu_mhz = false;
+    options.gpu_load = false;
+    options.gpu_temp = false;
+    options.gpu_power = false;
+    options.gpu_fan = false;
+    options.gpu_clock = false;
+    options.gpu_name = false;
+    options.ram = false;
+    options.swap = false;
+    options.disk_io = false;
+    options.disk_space = false;
+    options.network = false;
+    match preset {
+        0 => {
+            options.enabled = false;
+            options.graph = false;
+        }
+        1 => {
+            options.enabled = true;
+            options.compact = true;
+            options.graph = false;
+        }
+        2 => {
+            options.enabled = true;
+        }
+        3 => {
+            options.enabled = true;
+            options.cpu_load = true;
+            options.cpu_temp = true;
+            options.gpu_load = true;
+            options.gpu_temp = true;
+            options.gpu_power = true;
+            options.ram = true;
+        }
+        _ => {
+            options.enabled = true;
+            options.cpu_load = true;
+            options.cpu_temp = true;
+            options.cpu_mhz = true;
+            options.gpu_load = true;
+            options.gpu_temp = true;
+            options.gpu_power = true;
+            options.gpu_fan = true;
+            options.gpu_clock = true;
+            options.ram = true;
+            options.swap = true;
+            options.disk_io = true;
+            options.disk_space = true;
+            options.network = true;
+        }
+    }
+}
+
 impl HudOptions {
     pub fn from_config(config: &Config) -> Self {
         let mut options = Self::default();
+        let preset = config.integer("preset").unwrap_or(2).clamp(0, 4);
+        apply_preset(&mut options, preset);
         if config.flag("no_display") || config.explicitly_false("hud") {
-            options.enabled = false;
-        }
-        if config.integer("preset") == Some(0) {
             options.enabled = false;
         }
         options.position = HudPosition::parse(config.get("position"));
@@ -324,41 +384,55 @@ impl HudOptions {
         if let Some(margin) = config.number("margin") {
             options.margin = (margin as f32).clamp(0.0, 200.0);
         }
-        options.graph = !config.explicitly_false("frametime");
-        options.compact = config.flag("hud_compact");
-        options.cpu_load = config.flag("cpu_load") || config.flag("cpu");
-        options.cpu_temp = config.flag("cpu_temp");
-        options.cpu_mhz = config.flag("cpu_mhz");
-        options.gpu_load = config.flag("gpu_load") || config.flag("gpu");
-        options.gpu_temp = config.flag("gpu_temp");
-        options.gpu_power = config.flag("gpu_power");
-        options.gpu_fan = config.flag("gpu_fan");
-        options.gpu_clock = config.flag("gpu_clock") || config.flag("gpu_mem_clock");
-        options.gpu_name = config.flag("gpu_name");
-        options.ram = config.flag("ram");
-        options.swap = config.flag("swap");
-        options.disk_io = config.flag("io_read") || config.flag("io_write");
-        options.disk_space = config.flag("disk");
-        options.network = config.flag("network");
+        if config.explicitly_false("frametime") {
+            options.graph = false;
+        }
+        if config.flag("hud_compact") {
+            options.compact = true;
+        }
+        // Explicit metric keys override what the preset chose; a key with a
+        // falsy value turns that metric off.
+        let toggle = |key: &str, field: &mut bool| {
+            if config.flag(key) {
+                *field = true;
+            } else if config.explicitly_false(key) {
+                *field = false;
+            }
+        };
+        let cpu_toggle = |a: &str, b: &str, field: &mut bool| {
+            if config.flag(a) || config.flag(b) {
+                *field = true;
+            } else if config.explicitly_false(a) || config.explicitly_false(b) {
+                *field = false;
+            }
+        };
+        cpu_toggle("cpu_load", "cpu", &mut options.cpu_load);
+        toggle("cpu_temp", &mut options.cpu_temp);
+        toggle("cpu_mhz", &mut options.cpu_mhz);
+        cpu_toggle("gpu_load", "gpu", &mut options.gpu_load);
+        toggle("gpu_temp", &mut options.gpu_temp);
+        toggle("gpu_power", &mut options.gpu_power);
+        toggle("gpu_fan", &mut options.gpu_fan);
+        toggle("gpu_clock", &mut options.gpu_clock);
+        toggle("gpu_mem_clock", &mut options.gpu_clock);
+        toggle("gpu_name", &mut options.gpu_name);
+        toggle("ram", &mut options.ram);
+        toggle("swap", &mut options.swap);
+        toggle("io_read", &mut options.disk_io);
+        toggle("io_write", &mut options.disk_io);
+        toggle("disk", &mut options.disk_space);
+        toggle("network", &mut options.network);
         if config.flag("full") || config.flag("system") {
-            let all = HudOptions {
-                cpu_load: true,
-                cpu_temp: true,
-                cpu_mhz: true,
-                gpu_load: true,
-                gpu_temp: true,
-                gpu_power: true,
-                gpu_fan: true,
-                gpu_clock: true,
-                ram: true,
-                disk_io: false,
-                disk_space: false,
-                network: false,
-                gpu_name: false,
-                swap: false,
-                ..options.clone()
-            };
-            return all;
+            options.enabled = true;
+            options.cpu_load = true;
+            options.cpu_temp = true;
+            options.cpu_mhz = true;
+            options.gpu_load = true;
+            options.gpu_temp = true;
+            options.gpu_power = true;
+            options.gpu_fan = true;
+            options.gpu_clock = true;
+            options.ram = true;
         }
         options
     }
@@ -826,6 +900,29 @@ mod tests {
         hud.set_system_lines(vec!["CPU 12% 3.9GHz 57°C".into(), "GPU 47% 32°C 22W".into()]);
         let canvas = hud.draw(None);
         assert!(canvas.height >= height_before + 20, "{} vs {}", canvas.height, height_before);
+    }
+
+    #[test]
+    fn presets() {
+        let mut o = HudOptions::default();
+        apply_preset(&mut o, 0);
+        assert!(!o.enabled && !o.has_system());
+        apply_preset(&mut o, 1);
+        assert!(o.enabled && o.compact && !o.graph && !o.has_system());
+        apply_preset(&mut o, 2);
+        assert!(o.enabled && !o.compact && o.graph && !o.has_system());
+        apply_preset(&mut o, 3);
+        assert!(o.enabled && o.cpu_load && o.gpu_load && o.ram && !o.disk_io);
+        apply_preset(&mut o, 4);
+        assert!(o.enabled && o.cpu_mhz && o.gpu_fan && o.disk_io && o.network);
+        // preset from config, explicit keys override it
+        let config = Config::parse("preset=3\nnetwork\ncpu_temp=0\n").unwrap();
+        let options = HudOptions::from_config(&config);
+        assert!(options.cpu_load && options.gpu_load && options.network);
+        assert!(!options.cpu_temp);
+        assert!(!options.disk_io);
+        let off = HudOptions::from_config(&Config::parse("preset=0\n").unwrap());
+        assert!(!off.enabled);
     }
 
     #[test]

@@ -28,7 +28,7 @@ data/             example config, implicit-layer JSON, presets                  
 | 1 | Vulkan layer: negotiate + present hook + shm ring; `rusthud run`; FPS via CLI | FPS for Vulkan apps (vkcube/mpv/Proton) | 4–6 d (done) |
 | 2 | Overlay (Vulkan): draw list, font rasteriser/atlas, text, lines/bars/histogram, background/border/rounding, position/alpha/scale | visible HUD: FPS, frametime graph | 1.5–2 wk (done: FPS, avg, 1%/0.1% low, frame ms, frametime graph, position/alpha/font-size/compact) |
 | 3 | metrics crate: CPU/cores/MHz/temp, RAM/swap, disk/net, NVML GPU (fan/power/clock/throttle), game process, battery/gamepad, MPRIS; `rusthudd` socket | all base metrics in HUD | 1 wk (done: CPU/GPU/RAM/disk/net/process in HUD + `rusthud metrics`; battery/gamepad/MPRIS/daemon pending) |
-| 4 | config precedence, presets 0–4 + presets.conf, toggle keys, reload; evdev keys; `rusthud-ctl` | compatible config, full HUD control | 5–6 d |
+| 4 | config precedence, presets 0–4 + presets.conf, toggle keys, reload; evdev keys; `rusthud-ctl` | compatible config, full HUD control | 5–6 d (done: layered config, presets 0-4, `rusthud ctl` over Unix socket with toggle/preset/position/reload; custom presets.conf + evdev keys pending) |
 | 5 | OpenGL/EGL/GLX shim, GL overlay drawing, i686 build, `--dlsym` | OpenGL games and 32-bit | 1–1.5 wk |
 | 6 | FPS limit + vsync: present mode override, early/late wait, limit list + cycling, `gl_vsync` | limit and vsync working | 4–6 d |
 | 7 | CSV logging (interval/duration/autostart/versioning), summary percentiles, `rusthud-plot` | benchmark CSV + SVG | 3–4 d |

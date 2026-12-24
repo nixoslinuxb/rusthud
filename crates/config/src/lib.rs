@@ -1,4 +1,5 @@
-//! Configuration model for rusthud.
+//! Configuration model for rusthud: the file format and the precedence rules
+//! (system file, user file, per-application file, environment overrides).
 //!
 //! Phase 0 only defines the file format shared by every future surface (HUD,
 //! logging, limits): a line-oriented list of `key` or `key=value` options,
@@ -204,6 +205,63 @@ fn strip_trailing_comment(line: &str) -> &str {
     line
 }
 
+/// Loads the layered configuration for an application.
+///
+/// Later sources override earlier ones:
+/// 1. `<share>/rusthud/rusthud.conf`
+/// 2. `<home>/.config/rusthud/rusthud.conf`
+/// 3. `<home>/.config/rusthud/wine-<app>.conf` (Wine/Proton apps, `.exe` removed)
+/// 4. `<home>/.config/rusthud/<app>.conf`
+/// 5. `RUSTHUD_CONFIG` (comma-separated options)
+/// 6. `RUSTHUD_CONFIGFILE` (a whole file at the highest priority)
+///
+/// Missing files are skipped; a file with a syntax error is reported through
+/// `errors` and ignored, so one bad line never disables the HUD. `app` is the
+/// executable name (`std::env::current_exe` file name, or
+/// `/proc/self/comm` for Wine processes).
+pub fn load_layered(
+    home: &std::path::Path,
+    share: &std::path::Path,
+    app: Option<&str>,
+    env_config: Option<&str>,
+    env_file: Option<&std::path::Path>,
+) -> (Config, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut sources: Vec<std::path::PathBuf> = vec![
+        share.join("rusthud").join("rusthud.conf"),
+        home.join(".config").join("rusthud").join("rusthud.conf"),
+    ];
+    if let Some(app) = app.filter(|a| !a.is_empty()) {
+        let stem = app.strip_suffix(".exe").unwrap_or(app);
+        sources.push(home.join(".config").join("rusthud").join(format!("wine-{stem}.conf")));
+        sources.push(home.join(".config").join("rusthud").join(format!("{stem}.conf")));
+    }
+    let mut merged = Config::empty();
+    let mut apply_text = |label: &str, text: &str, errors: &mut Vec<String>| match Config::parse(text) {
+        Ok(config) => {
+            for (key, value) in config.iter() {
+                merged.set(key, value);
+            }
+        }
+        Err(error) => errors.push(format!("{label}: {error}")),
+    };
+    for path in sources {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            apply_text(&path.display().to_string(), &text, &mut errors);
+        }
+    }
+    if let Some(env_config) = env_config {
+        let list = env_config.replace(',', "\n");
+        apply_text("RUSTHUD_CONFIG", &list, &mut errors);
+    }
+    if let Some(file) = env_file {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            apply_text(&file.display().to_string(), &text, &mut errors);
+        }
+    }
+    (merged, errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +309,48 @@ mod tests {
         assert_eq!(err.line, 2);
         let err2 = Config::parse("=1\n").unwrap_err();
         assert_eq!(err2.line, 1);
+    }
+
+    #[test]
+    fn layered_precedence() {
+        let root = std::env::temp_dir().join(format!("rusthud-cfg-{}", std::process::id()));
+        let home = root.join("home");
+        let share = root.join("share");
+        let user_dir = home.join(".config/rusthud");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(share.join("rusthud")).unwrap();
+        std::fs::write(share.join("rusthud/rusthud.conf"), "fps\nposition=top-left\nfont_size=14\n").unwrap();
+        std::fs::write(user_dir.join("rusthud.conf"), "font_size=18\ncpu_temp\n").unwrap();
+        std::fs::write(user_dir.join("game.conf"), "position=bottom-right\n").unwrap();
+        std::fs::write(user_dir.join("wine-game.conf"), "gpu_load\n").unwrap();
+
+        // app name with .exe also matches the wine file
+        let (config, errors) = load_layered(&home, &share, Some("game.exe"), Some("alpha=0.5").into(), None);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(config.flag("fps"));
+        assert!(config.flag("cpu_temp"));
+        assert!(config.flag("gpu_load"));
+        assert_eq!(config.get("font_size"), Some("18"));
+        assert_eq!(config.get("position"), Some("bottom-right"));
+        assert_eq!(config.get("alpha"), Some("0.5"));
+
+        // env config wins over everything, env file wins over env config
+        let env_file = root.join("forced.conf");
+        std::fs::write(&env_file, "alpha=0.9\n").unwrap();
+        let (config, _) = load_layered(&home, &share, Some("game"), Some("alpha=0.5\nposition=top-right").into(), Some(&env_file));
+        assert_eq!(config.get("alpha"), Some("0.9"));
+        // RUSTHUD_CONFIG (position) wins over the app file; the env file only
+        // overrides the keys it names.
+        assert_eq!(config.get("position"), Some("top-right"));
+
+        // a broken file is reported and skipped, the rest still loads
+        std::fs::write(user_dir.join("game.conf"), "bad name=1\n").unwrap();
+        let (config, errors) = load_layered(&home, &share, Some("game"), None, None);
+        assert_eq!(errors.len(), 1);
+        assert!(config.flag("fps"));
+        // the broken app file contributes nothing; the system file's value stays
+        assert_eq!(config.get("position"), Some("top-left"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
