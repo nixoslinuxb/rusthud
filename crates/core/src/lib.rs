@@ -86,6 +86,44 @@ pub fn find_ring_files() -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+/// True while a process with `pid` exists.
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: kill(pid, 0) only checks existence/permission.
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Removes rings and control sockets left behind by processes that exited.
+/// Called when a game starts writing; cheap (one directory scan) and only
+/// once per process.
+pub fn cleanup_stale(keep_pid: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for dir in runtime_dirs() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let pid_text = name
+                    .strip_prefix("fps-")
+                    .and_then(|s| s.strip_suffix(".bin"))
+                    .or_else(|| name.strip_prefix("control-").and_then(|s| s.strip_suffix(".sock")));
+                if let Some(pid_text) = pid_text {
+                    if let Ok(pid) = pid_text.parse::<u32>() {
+                        if pid != keep_pid && !pid_alive(pid) {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Creates the ring directory with private permissions if needed.
 fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if !dir.exists() {

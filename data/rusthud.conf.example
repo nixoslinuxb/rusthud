@@ -1,0 +1,40 @@
+# rusthud example configuration (copy to ~/.config/rusthud/rusthud.conf)
+#
+# HUD
+preset=2
+position=top-left
+font_size=16
+alpha=1.0
+background_alpha=0.55
+font_file=/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf
+# hud_compact
+# no_display
+# hud=0
+
+# System metrics (preset 3 enables cpu/gpu/ram; preset 4 more)
+# cpu_load
+# cpu_temp
+# cpu_mhz
+# gpu_load
+# gpu_temp
+# gpu_power
+# gpu_fan
+# gpu_clock
+# ram
+# swap
+# disk
+# network
+
+# Frame pacing
+# fps_limit=60,30,0
+# fps_limit_method=late
+# vsync=3
+# gl_vsync=1
+
+# CSV logging (rusthud plot turns the logs into a chart)
+# output_folder=~/Videos/rusthud
+# output_file=
+# log_interval=0
+# log_versioning
+# autostart_log=0
+# log_duration=0

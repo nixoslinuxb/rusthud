@@ -243,16 +243,39 @@ fn cmd_watch(args: &[String]) -> i32 {
     }
 }
 
-fn gl_shim_path() -> Option<PathBuf> {
+fn gl_shim_path(program: &str) -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    let candidate = data.join("rusthud").join("librusthud_gl.so");
+    // Pick the shim matching the program's ELF class: a 32-bit game cannot
+    // load the 64-bit library (and the loader skips the wrong one noisily).
+    let is_32 = std::fs::read(program)
+        .ok()
+        .filter(|bytes| bytes.len() > 4 && &bytes[..4] == b"\x7fELF")
+        .map(|bytes| bytes[4] == 1)
+        .unwrap_or(false);
+    let candidate = if is_32 {
+        data.join("rusthud").join("lib32").join("librusthud_gl.so")
+    } else {
+        data.join("rusthud").join("librusthud_gl.so")
+    };
     if candidate.is_file() {
         Some(candidate)
     } else {
         None
     }
+}
+
+/// Resolves a command name through PATH (for the ELF-class probe).
+fn resolve_program(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return Some(PathBuf::from(name));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
 }
 
 fn cmd_run(args: &[String]) -> i32 {
@@ -269,7 +292,8 @@ fn cmd_run(args: &[String]) -> i32 {
     // the program uses neither API.
     let mut cmd = Command::new(command);
     cmd.args(rest).env("RUSTHUD", "1");
-    if let Some(gl) = gl_shim_path() {
+    let program_path = resolve_program(command);
+    if let Some(gl) = program_path.as_deref().and_then(|p| gl_shim_path(&p.to_string_lossy())) {
         let previous = std::env::var("LD_PRELOAD").unwrap_or_default();
         if !previous.split(':').any(|p| p == gl.to_string_lossy()) {
             let value = if previous.is_empty() {

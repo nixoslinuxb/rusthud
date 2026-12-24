@@ -1,0 +1,58 @@
+# Maintainer: yhcramo <yhcramo@users.noreply.github.com>
+#
+# rusthud — Rust reimplementation of a Linux game performance overlay
+# (Vulkan implicit layer + OpenGL shim + CLI). Builds from source with cargo;
+# the build needs network access once to fetch the crates in Cargo.lock.
+
+pkgname=rusthud-git
+pkgver=0.1.0.r0.g8e6ee59
+pkgrel=1
+pkgdesc="Rust game performance overlay: Vulkan layer, OpenGL shim, HUD, metrics, frame limiter and CSV logging"
+arch=('x86_64')
+url="https://github.com/nixoslinuxb/rusthud"
+license=('MIT')
+depends=('glibc')
+makedepends=('cargo' 'git' 'glslc' 'lib32-glibc')
+provides=('rusthud')
+conflicts=('rusthud')
+source=("rusthud::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd rusthud
+  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd rusthud
+  export CARGO_HOME="$srcdir/cargo-home"
+  cargo fetch --locked
+}
+
+build() {
+  cd rusthud
+  export CARGO_HOME="$srcdir/cargo-home"
+  cargo build --release --frozen --workspace
+  if command -v rustup >/dev/null && rustup target list --installed | grep -q i686-unknown-linux-gnu && [ -e /usr/lib32/libc.so.6 ]; then
+    cargo build --release --frozen --target i686-unknown-linux-gnu -p rusthud-vk-layer -p rusthud-gl-shim
+  fi
+}
+
+package() {
+  cd rusthud
+  install -Dm0755 target/release/rusthud "$pkgdir/usr/bin/rusthud"
+  install -Dm0755 target/release/libvulkan_rusthud.so "$pkgdir/usr/lib/rusthud/libvulkan_rusthud.so"
+  install -Dm0755 target/release/librusthud_gl.so "$pkgdir/usr/lib/rusthud/librusthud_gl.so"
+  install -Dm0644 data/rusthud.conf.example "$pkgdir/usr/share/rusthud/rusthud.conf"
+  mkdir -p "$pkgdir/usr/share/vulkan/implicit_layer.d"
+  sed "s|@LIB@|/usr/lib/rusthud/libvulkan_rusthud.so|" data/rusthud.x86_64.json.in \
+    > "$pkgdir/usr/share/vulkan/implicit_layer.d/rusthud.x86_64.json"
+  if [ -f target/i686-unknown-linux-gnu/release/libvulkan_rusthud.so ]; then
+    install -Dm0755 target/i686-unknown-linux-gnu/release/libvulkan_rusthud.so "$pkgdir/usr/lib/rusthud/lib32/libvulkan_rusthud.so"
+    install -Dm0755 target/i686-unknown-linux-gnu/release/librusthud_gl.so "$pkgdir/usr/lib/rusthud/lib32/librusthud_gl.so"
+    sed "s|@LIB32@|/usr/lib/rusthud/lib32/libvulkan_rusthud.so|" data/rusthud.x86.json.in \
+      > "$pkgdir/usr/share/vulkan/implicit_layer.d/rusthud.x86.json"
+  fi
+  install -Dm0644 README.md "$pkgdir/usr/share/doc/rusthud/README.md"
+  install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/rusthud/LICENSE" 2>/dev/null || true
+}

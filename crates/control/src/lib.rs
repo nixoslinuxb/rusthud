@@ -319,24 +319,7 @@ pub fn start_control_socket(control: Arc<Mutex<Control>>) {
         }
     };
     let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    // Remove stale sockets of dead processes in the same directory, so
-    // `rusthud-ctl` without --pid always finds the live one quickly.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("control-") {
-                if let Some(pid_text) = rest.strip_suffix(".sock") {
-                    if let Ok(pid) = pid_text.parse::<i32>() {
-                        if pid != std::process::id() as i32
-                            && unsafe { libc::kill(pid, 0) } != 0
-                        {
-                            let _ = std::fs::remove_file(entry.path());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    rusthud_core::cleanup_stale(std::process::id());
     std::thread::Builder::new()
         .name("rusthud-ctl".into())
         .spawn(move || {

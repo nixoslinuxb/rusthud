@@ -345,6 +345,7 @@ fn record_present() -> Option<u64> {
         if std::env::var_os("RUSTHUD").is_none() {
             return None;
         }
+        rusthud_core::cleanup_stale(std::process::id());
         let pid = std::process::id();
         let name = rusthud_core::ring_file_name(pid);
         for dir in rusthud_core::runtime_dirs() {

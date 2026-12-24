@@ -6,7 +6,12 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 7 (CSV logging + plotter) works.** With `output_folder=DIR`
+**Status: phases 0-7 and 32-bit work; packaging is prepared.** Both the Vulkan
+layer and the OpenGL shim are also built for i686 (`lib32/`), so 32-bit games
+(Wine/Steam titles) get the same counter, HUD, limiter and logger. `rusthud
+run` picks the shim matching the game's ELF class. Linux builds only.
+
+**Phase 7 (CSV logging + plotter):** With `output_folder=DIR`
 configured, a log is written as `<app>_YYYY-MM-DD_HH-MM-SS.csv` (or
 `output_file=name.csv`): one row per present (or per `log_interval` ms) with
 `time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps`. `autostart_log=N`
@@ -85,9 +90,18 @@ changes keep the configured position/size/style.
 
 This builds the workspace and installs:
 
-- `~/.local/share/rusthud/libvulkan_rusthud.so` — the Vulkan implicit layer
+- `~/.local/share/rusthud/libvulkan_rusthud.so` — the 64-bit Vulkan implicit layer
+- `~/.local/share/rusthud/librusthud_gl.so` — the 64-bit OpenGL shim
 - `~/.local/share/vulkan/implicit_layer.d/rusthud.x86_64.json` — its manifest
 - `~/.local/bin/rusthud` — the CLI
+- with `rustup target add i686-unknown-linux-gnu` and 32-bit libc present:
+  `~/.local/share/rusthud/lib32/{libvulkan_rusthud.so,librusthud_gl.so}` and
+  `rusthud.x86.json` (32-bit manifest)
+
+A distro package recipe is in `packaging/PKGBUILD` (`rusthud-git`, builds from
+source with cargo; installs to `/usr/lib/rusthud` and
+`/usr/share/vulkan/implicit_layer.d`). An annotated example config is
+`data/rusthud.conf.example`.
 
 The layer is enabled when `RUSTHUD=1` is set (and disabled by
 `RUSTHUD_DISABLE=1`). Vulkan applications pick it up automatically from the
@@ -138,7 +152,8 @@ share `/run/user`). Files are `0600`, directories `0700`.
   `overlay_CreateInstance` recursion when another layer such as MangoHud was
   also active.)
 - The present path does no allocation for the counting path: the ring mapping
-  is created once on the first present. The HUD canvas is rebuilt at most every
+  is created once on the first present. Rings and control sockets of exited
+  processes are removed when a new game starts (checked via `kill(pid, 0)`). The HUD canvas is rebuilt at most every
   200 ms and uploaded once per rebuild; presents in between only submit the
   quad. The HUD's command pool is created lazily on the first present with the
   queue family of the queue actually presenting (creating it with an arbitrary
