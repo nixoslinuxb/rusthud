@@ -6,7 +6,17 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phase 5 (OpenGL) works.** The Vulkan layer and the OpenGL shim
+**Status: phase 6 (frame limiter + vsync) works.** `fps_limit=60,30,0` (or
+`+`-separated) limits the frame rate in both the Vulkan present path and the
+OpenGL swap hook, with `fps_limit_method=late` (present first, sleep after —
+lowest latency, the default) or `early` (sleep before presenting). `rusthud ctl
+fps_limit 45|off|next` changes or cycles the list live. `vsync=0..3`
+(0 adaptive/FIFO_RELAXED, 1 off/IMMEDIATE, 2 mailbox, 3 on/FIFO) or
+`vulkan_present_mode=IMMEDIATE_KHR|MAILBOX_KHR|FIFO_KHR|FIFO_RELAXED_KHR`
+forces the Vulkan present mode when the surface supports it; `gl_vsync=-1..n`
+overrides the game's `eglSwapInterval`.
+
+**Phase 5 (OpenGL):** The Vulkan layer and the OpenGL shim
 (`librusthud_gl.so`, `LD_PRELOAD`ed by `rusthud run`) both count frames into the
 same ring and draw the same HUD: OpenGL via `eglSwapBuffers` /
 `eglSwapBuffersWithDamageKHR` / `glXSwapBuffers` hooks (including the
@@ -35,7 +45,10 @@ CPU/GPU/RAM, 4 detailed), `position=top-left|top-right|middle-left|middle-right|
 `gpu_power`, `gpu_fan`, `gpu_clock`, `gpu_name`, `ram`, `swap`, `disk`,
 `io_read`/`io_write`, `network`, or `full` for the common set — explicit keys
 override the preset, `key=0` turns a metric off. System metrics are sampled
-once a second.
+once a second. Frame pacing: `fps_limit=60,30,0`, `fps_limit_method=late|early`,
+`vsync=0..3`, `vulkan_present_mode=...`, `gl_vsync=-1..n`. (Inside
+`RUSTHUD_CONFIG`, which separates options with commas, use `+` inside lists:
+`RUSTHUD_CONFIG="fps_limit=30+60+0"`; in a config file commas are fine.)
 
 Config precedence (later wins, missing files skipped, a broken file is reported
 and ignored): `/usr/share/rusthud/rusthud.conf` → `~/.config/rusthud/rusthud.conf`
@@ -46,8 +59,9 @@ merged result for a process.
 While a game runs, `rusthud ctl` talks to its control socket
 (`$XDG_RUNTIME_DIR/rusthud/control-<pid>.sock`, last-used process when `--pid` is
 omitted): `rusthud ctl status`, `hud on|off|toggle`, `preset 0-4`, `next`,
-`prev`, `position bottom-right`, `reload`. Preset changes keep the configured
-position/size/style.
+`prev`, `position bottom-right`, `reload`, `fps_limit 45|off|next`,
+`vsync location: off|on|mailbox|adaptive`, `gl_vsync 0`. Preset changes keep
+the configured position/size/style.
 
 ## Build and install (per user, no root)
 

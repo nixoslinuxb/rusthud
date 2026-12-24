@@ -696,6 +696,97 @@ pub unsafe extern "C" fn eglSwapBuffersWithDamageEXT(
 }
 
 type EglGetProcAddressFn = unsafe extern "C" fn(*const c_char) -> *const c_void;
+type EglSwapIntervalFn = unsafe extern "C" fn(*mut c_void, i32) -> u32;
+
+/// `gl_vsync`: the game's `eglSwapInterval` call is overridden with the
+/// configured value (0 off, 1 on, -1 adaptive, n sync to refresh/n).
+#[no_mangle]
+pub unsafe extern "C" fn eglSwapInterval(dpy: *mut c_void, interval: i32) -> u32 {
+    let next = real_symbol::<EglSwapIntervalFn>(c"eglSwapInterval");
+    let effective = cached_control()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .gl_swap_interval()
+        .unwrap_or(interval);
+    match next {
+        Some(f) => f(dpy, effective),
+        None => 0,
+    }
+}
+
+/// The process's control block, loaded lazily (so `eglSwapInterval` never
+/// starts the socket before the first swap does).
+fn cached_control() -> Arc<Mutex<rusthud_control::Control>> {
+    static CONTROL: OnceLock<Arc<Mutex<rusthud_control::Control>>> = OnceLock::new();
+    CONTROL.get_or_init(|| control_for_process().0).clone()
+}
+
+/// Frame limiter state for the OpenGL swap hook.
+static GL_LAST_PACE_NS: Mutex<u64> = Mutex::new(0);
+
+fn gl_limit_target(limit_fps: f64, now: u64) -> Option<u64> {
+    if !(limit_fps > 0.0) || !limit_fps.is_finite() {
+        return None;
+    }
+    let period = (1e9 / limit_fps) as u64;
+    let mut last = GL_LAST_PACE_NS.lock().unwrap_or_else(|p| p.into_inner());
+    if *last == 0 {
+        *last = now;
+        return None;
+    }
+    Some(last.saturating_add(period))
+}
+
+fn gl_limit_commit(target: Option<u64>) {
+    if let Some(target) = target {
+        let now = now_monotonic_ns().unwrap_or(target);
+        let mut last = GL_LAST_PACE_NS.lock().unwrap_or_else(|p| p.into_inner());
+        *last = target.max(now);
+    }
+}
+
+fn gl_sleep_until(target: u64) {
+    loop {
+        let now = now_monotonic_ns().unwrap_or(target);
+        if now >= target {
+            break;
+        }
+        let delta = target - now;
+        if delta > 2_000_000 {
+            std::thread::sleep(std::time::Duration::from_nanos(delta - 1_000_000));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+fn gl_limit_before() -> (Option<u64>, bool) {
+    let control = cached_control();
+    let (limit, late) = {
+        let c = control.lock().unwrap_or_else(|p| p.into_inner());
+        (c.limit.current(), c.limit.late)
+    };
+    let now = now_monotonic_ns().unwrap_or(0);
+    let target = gl_limit_target(limit, now);
+    if let (Some(t), false) = (target, late) {
+        if t > now {
+            gl_sleep_until(t);
+        }
+    }
+    (target, late)
+}
+
+fn gl_limit_after(target: Option<u64>, late: bool) {
+    if let Some(t) = target {
+        if late {
+            let now = now_monotonic_ns().unwrap_or(t);
+            if t > now {
+                gl_sleep_until(t);
+            }
+        }
+        gl_limit_commit(Some(t));
+    }
+}
 
 /// Some renderers (libplacebo, Electron, SDL) resolve the swap entry points
 /// through `eglGetProcAddress` / `glXGetProcAddress` and call those pointers
@@ -708,6 +799,7 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
                 "eglSwapBuffers" => return eglSwapBuffers as *const c_void,
                 "eglSwapBuffersWithDamageKHR" => return eglSwapBuffersWithDamageKHR as *const c_void,
                 "eglSwapBuffersWithDamageEXT" => return eglSwapBuffersWithDamageEXT as *const c_void,
+                "eglSwapInterval" => return eglSwapInterval as *const c_void,
                 _ => {}
             }
         }
@@ -778,10 +870,13 @@ pub unsafe extern "C" fn eglSwapBuffers(dpy: *mut c_void, surface: *mut c_void) 
         let (w, h) = surface_size(dpy, surface);
         before_swap(w, h);
     }));
-    match next {
+    let (target, late) = gl_limit_before();
+    let result = match next {
         Some(f) => f(dpy, surface),
         None => 0,
-    }
+    };
+    gl_limit_after(target, late);
+    result
 }
 
 #[no_mangle]
@@ -798,10 +893,11 @@ pub unsafe extern "C" fn eglSwapBuffersWithDamageKHR(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         hud_drawn = before_swap(w, h);
     }));
+    let (target, late) = gl_limit_before();
     // The HUD lives outside the video's damage rect (in a corner border): a
     // partial-damage swap would never commit those pixels, so when the HUD
     // was drawn this frame, swap the whole surface instead.
-    match next {
+    let result = match next {
         Some(f) => {
             if hud_drawn && w > 0 && h > 0 {
                 let full = [0i32, 0, w, h];
@@ -811,7 +907,9 @@ pub unsafe extern "C" fn eglSwapBuffersWithDamageKHR(
             }
         }
         None => 0,
-    }
+    };
+    gl_limit_after(target, late);
+    result
 }
 
 #[no_mangle]

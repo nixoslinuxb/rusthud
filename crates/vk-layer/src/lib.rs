@@ -252,6 +252,7 @@ impl VkFns {
 // --- layer state -------------------------------------------------------------
 
 struct DeviceState {
+    physical_device: vk::PhysicalDevice,
     next_gdpa: vk::PFN_vkGetDeviceProcAddr,
     next_present: Option<vk::PFN_vkQueuePresentKHR>,
     next_get_queue: Option<vk::PFN_vkGetDeviceQueue>,
@@ -1330,6 +1331,7 @@ unsafe extern "system" fn rusthud_create_device(
             state.devices.insert(
                 created.as_raw(),
                 Arc::new(DeviceState {
+                    physical_device,
                     next_gdpa,
                     next_present,
                     next_get_queue,
@@ -1387,6 +1389,40 @@ unsafe extern "system" fn rusthud_get_device_queue2(
     }
 }
 
+/// Maps a normalized present-mode name to the Vulkan enum.
+fn present_mode_from_name(name: &str) -> Option<vk::PresentModeKHR> {
+    match name {
+        "IMMEDIATE_KHR" | "IMMEDIATE" => Some(vk::PresentModeKHR::IMMEDIATE),
+        "MAILBOX_KHR" | "MAILBOX" => Some(vk::PresentModeKHR::MAILBOX),
+        "FIFO_KHR" | "FIFO" => Some(vk::PresentModeKHR::FIFO),
+        "FIFO_RELAXED_KHR" | "FIFO_RELAXED" => Some(vk::PresentModeKHR::FIFO_RELAXED),
+        _ => None,
+    }
+}
+
+/// Asks the driver which present modes the surface supports.
+unsafe fn supported_present_modes(
+    device_state: &DeviceState,
+    device: vk::Device,
+    surface: vk::SurfaceKHR,
+) -> Vec<vk::PresentModeKHR> {
+    let Some(get_modes) = transmute_proc::<vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
+        (device_state.next_gdpa)(device, c"vkGetPhysicalDeviceSurfacePresentModesKHR".as_ptr()),
+    ) else {
+        return Vec::new();
+    };
+    let mut count = 0u32;
+    if get_modes(device_state.physical_device, surface, &mut count, std::ptr::null_mut()) != vk::Result::SUCCESS || count == 0 {
+        return Vec::new();
+    }
+    let mut modes = vec![vk::PresentModeKHR::FIFO; count as usize];
+    if get_modes(device_state.physical_device, surface, &mut count, modes.as_mut_ptr()) != vk::Result::SUCCESS {
+        return Vec::new();
+    }
+    modes.truncate(count as usize);
+    modes
+}
+
 unsafe extern "system" fn rusthud_create_swapchain(
     device: vk::Device,
     create_info: *const vk::SwapchainCreateInfoKHR<'_>,
@@ -1404,8 +1440,45 @@ unsafe extern "system" fn rusthud_create_swapchain(
     let Some(next) = next else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let result = next(device, create_info, allocator, swapchain);
-    if result != vk::Result::SUCCESS || create_info.is_null() || swapchain.is_null() {
+    if create_info.is_null() {
+        return next(device, create_info, allocator, swapchain);
+    }
+    // vsync / vulkan_present_mode: force the configured present mode when the
+    // surface supports it, otherwise leave the game's choice alone.
+    let mut forced: Option<vk::SwapchainCreateInfoKHR<'_>> = None;
+    let (want, dev_state) = {
+        let control = control_for_process().0;
+        let want = control.lock().unwrap_or_else(|p| p.into_inner()).vulkan_present_mode().map(str::to_string);
+        let dev = layer_state().lock().ok().and_then(|state| state.devices.get(&device.as_raw()).cloned());
+        (want, dev)
+    };
+    if let (Some(want), Some(dev_state)) = (want, dev_state) {
+        if let Some(mode) = present_mode_from_name(&want) {
+            let surface = (*create_info).surface;
+            let supported = supported_present_modes(&dev_state, device, surface);
+            if supported.contains(&mode) {
+                if (*create_info).present_mode != mode {
+                    // Copy the create info and swap the present mode.
+                    let mut copy: vk::SwapchainCreateInfoKHR<'_> = std::mem::zeroed();
+                    std::ptr::copy_nonoverlapping(
+                        create_info as *const u8,
+                        &mut copy as *mut _ as *mut u8,
+                        std::mem::size_of::<vk::SwapchainCreateInfoKHR<'_>>(),
+                    );
+                    copy.present_mode = mode;
+                    forced = Some(copy);
+                }
+            } else if log_enabled() {
+                log(&format!("present mode {want} not supported by the surface; keeping the game's"));
+            }
+        }
+    }
+    let info_ptr: *const vk::SwapchainCreateInfoKHR<'_> = match &forced {
+        Some(copy) => copy as *const _,
+        None => create_info,
+    };
+    let result = next(device, info_ptr, allocator, swapchain);
+    if result != vk::Result::SUCCESS || swapchain.is_null() {
         return result;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1489,6 +1562,51 @@ unsafe extern "system" fn rusthud_destroy_swapchain(
     }
 }
 
+/// Frame limiter state: the monotonic time (ns) the last limited frame was
+/// scheduled for.
+static LAST_PACE_NS: Mutex<u64> = Mutex::new(0);
+
+fn sleep_until_ns(target: u64) {
+    loop {
+        let now = now_monotonic_ns().unwrap_or(target);
+        if now >= target {
+            break;
+        }
+        let delta = target - now;
+        if delta > 2_000_000 {
+            std::thread::sleep(std::time::Duration::from_nanos(delta - 1_000_000));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Returns the target present time for the current frame when a limit is on.
+fn limit_target(limit_fps: f64, now: u64) -> Option<u64> {
+    if !(limit_fps > 0.0) || !limit_fps.is_finite() {
+        return None;
+    }
+    let period = (1e9 / limit_fps) as u64;
+    let mut last = LAST_PACE_NS.lock().unwrap_or_else(|p| p.into_inner());
+    if *last == 0 {
+        *last = now;
+        return None;
+    }
+    let target = last.saturating_add(period);
+    if target == 0 {
+        return None;
+    }
+    Some(target)
+}
+
+fn limit_commit(target: Option<u64>) {
+    if let Some(target) = target {
+        let now = now_monotonic_ns().unwrap_or(target);
+        let mut last = LAST_PACE_NS.lock().unwrap_or_else(|p| p.into_inner());
+        *last = target.max(now);
+    }
+}
+
 unsafe extern "system" fn rusthud_queue_present(
     queue: vk::Queue,
     present_info: *const vk::PresentInfoKHR<'_>,
@@ -1540,7 +1658,36 @@ unsafe extern "system" fn rusthud_queue_present(
         }
     }
 
+    // Frame limiter: `late` (default) presents immediately and sleeps after,
+    // for the lowest latency; `early` sleeps before presenting.
+    let (limit_fps, limit_late) = {
+        let control = control_for_process().0;
+        let c = control.lock().unwrap_or_else(|p| p.into_inner());
+        (c.limit.current(), c.limit.late)
+    };
+    let now = now_monotonic_ns().unwrap_or(0);
+    let target = limit_target(limit_fps, now);
+    let mut paced = false;
+    if let (Some(target), false) = (target, limit_late) {
+        if target > now {
+            sleep_until_ns(target);
+        }
+        paced = true;
+    }
     let result = next(queue, present_info);
+    if let Some(target) = target {
+        if limit_late {
+            let after = now_monotonic_ns().unwrap_or(now);
+            if target > after {
+                sleep_until_ns(target);
+            }
+        }
+    }
+    if paced {
+        limit_commit(target);
+    } else if target.is_some() {
+        limit_commit(target);
+    }
     if result == vk::Result::SUCCESS || result == vk::Result::SUBOPTIMAL_KHR {
         // Never let a counter bug panic into the game.
         let _ = catch_unwind(AssertUnwindSafe(record_present));

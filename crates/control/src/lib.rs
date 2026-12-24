@@ -17,6 +17,83 @@ fn log(message: &str) {
     }
 }
 
+/// Frame-rate limiter settings (`fps_limit`, `fps_limit_method`).
+#[derive(Debug, Clone)]
+pub struct LimitSettings {
+    /// The configured list, e.g. `[60, 30, 0]` (0 = unlimited).
+    pub values: Vec<f64>,
+    /// Index into `values` of the limit in effect.
+    pub index: usize,
+    /// `late` (sleep after a frame is shown, the default) or `early`.
+    pub late: bool,
+    /// The value before any limit was configured (config default is off).
+    pub enabled: bool,
+}
+
+impl Default for LimitSettings {
+    fn default() -> Self {
+        Self { values: Vec::new(), index: 0, late: true, enabled: false }
+    }
+}
+
+impl LimitSettings {
+    pub fn parse(config: &Config) -> Self {
+        let mut values = Vec::new();
+        if let Some(raw) = config.get("fps_limit") {
+            for part in raw.split([',', '+']) {
+                if let Ok(value) = part.trim().parse::<f64>() {
+                    if value.is_finite() && value >= 0.0 && value <= 1000.0 {
+                        values.push(value);
+                    }
+                }
+            }
+        }
+        let late = match config.get("fps_limit_method") {
+            Some(v) if v.eq_ignore_ascii_case("early") => false,
+            _ => true,
+        };
+        let enabled = !values.is_empty() && values[(0).min(values.len() - 1)] > 0.0;
+        Self { values, index: 0, late, enabled }
+    }
+
+    /// Current limit in frames per second; 0 means unlimited.
+    pub fn current(&self) -> f64 {
+        if !self.enabled || self.values.is_empty() {
+            0.0
+        } else {
+            self.values[self.index.min(self.values.len() - 1)]
+        }
+    }
+
+    pub fn cycle(&mut self) {
+        if self.values.is_empty() {
+            return;
+        }
+        // "next": move through the list, wrapping; a 0 entry is "off".
+        self.index = (self.index + 1) % self.values.len();
+        self.enabled = true;
+    }
+
+    pub fn set(&mut self, value: f64) {
+        if value <= 0.0 {
+            self.enabled = false;
+            return;
+        }
+        // Match an existing entry so cycling stays predictable; otherwise
+        // replace the first entry.
+        if let Some(position) = self.values.iter().position(|v| (*v - value).abs() < 0.01) {
+            self.index = position;
+        } else if self.values.is_empty() {
+            self.values.push(value);
+            self.index = 0;
+        } else {
+            self.values[0] = value;
+            self.index = 0;
+        }
+        self.enabled = true;
+    }
+}
+
 /// Live HUD state shared between the present path and the control socket.
 pub struct Control {
     /// Bumped on every change so swapchains notice and re-read the options.
@@ -27,6 +104,14 @@ pub struct Control {
     /// Position/size/style from the config file, kept across presets.
     pub style: HudOptions,
     pub options: HudOptions,
+    /// Frame-rate limit (Vulkan present path and OpenGL swap hook).
+    pub limit: LimitSettings,
+    /// `vsync` / `gl_vsync` for OpenGL (`eglSwapInterval`), None = untouched.
+    pub gl_vsync: Option<i32>,
+    /// `vulkan_present_mode` or `vsync` for Vulkan, None = the game's choice.
+    pub vk_present_mode: Option<String>,
+    /// `vsync` from the config as the Vulkan mapping when present_mode is not set.
+    pub vk_vsync: Option<i64>,
 }
 
 impl Control {
@@ -53,7 +138,40 @@ impl Control {
             preset,
             style,
             options,
+            limit: LimitSettings::default(),
+            gl_vsync: None,
+            vk_present_mode: None,
+            vk_vsync: None,
         }
+    }
+
+    /// Applies the limiter and vsync keys from a parsed config.
+    pub fn apply_runtime_config(&mut self, config: &Config) {
+        self.limit = LimitSettings::parse(config);
+        self.gl_vsync = config.integer("gl_vsync").map(|v| v as i32);
+        self.vk_vsync = config.integer("vsync");
+        self.vk_present_mode = config.get("vulkan_present_mode").map(|v| v.trim().to_ascii_uppercase());
+    }
+
+    /// The Vulkan present mode the layer should force, if any.
+    pub fn vulkan_present_mode(&self) -> Option<&str> {
+        if let Some(mode) = &self.vk_present_mode {
+            return Some(mode.as_str());
+        }
+        // MangoHud's Vulkan mapping: 0 adaptive, 1 off (IMMEDIATE), 2 mailbox,
+        // 3 on (FIFO).
+        match self.vk_vsync {
+            Some(0) => Some("FIFO_RELAXED_KHR"),
+            Some(1) => Some("IMMEDIATE_KHR"),
+            Some(2) => Some("MAILBOX_KHR"),
+            Some(3) => Some("FIFO_KHR"),
+            _ => None,
+        }
+    }
+
+    /// The interval passed to `eglSwapInterval`, if overridden.
+    pub fn gl_swap_interval(&self) -> Option<i32> {
+        self.gl_vsync
     }
 
     pub fn apply_preset(&mut self, preset: i64) {
@@ -73,17 +191,23 @@ impl Control {
         let mut next = Control::from_options(options, preset);
         next.visible = visible_was && enabled;
         next.version = self.version + 1;
+        // The limiter/vsync settings come from the reloaded config too.
+        let (config, _) = load_layered_config();
+        next.apply_runtime_config(&config);
         *self = next;
     }
 
     pub fn status(&self) -> String {
         format!(
-            "visible={} preset={} position={:?} font_size={} enabled={} version={}",
+            "visible={} preset={} position={:?} font_size={} enabled={} fps_limit={} method={} vsync={} version={}",
             if self.visible { 1 } else { 0 },
             self.preset,
             self.options.position,
             self.options.font_size,
             if self.options.enabled { 1 } else { 0 },
+            self.limit.current(),
+            if self.limit.late { "late" } else { "early" },
+            self.vulkan_present_mode().unwrap_or("game"),
             self.version,
         )
     }
@@ -120,7 +244,9 @@ pub fn control_for_process() -> (Arc<Mutex<Control>>, Option<HudFont>) {
         }
     };
     let _ = FONT.set(font.clone());
-    let control = Arc::new(Mutex::new(Control::from_options(options, preset)));
+    let mut state = Control::from_options(options, preset);
+    state.apply_runtime_config(&config);
+    let control = Arc::new(Mutex::new(state));
     *cell = Some(control.clone());
     drop(cell);
     start_control_socket(control.clone());
@@ -275,6 +401,43 @@ pub fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> Stri
             control.version += 1;
             format!("ok {}", control.status())
         }
+        ("fps_limit", Some("next")) | ("limit", Some("next")) | ("next_limit", _) => {
+            control.limit.cycle();
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("fps_limit", Some("off")) | ("limit", Some("off")) => {
+            control.limit.set(0.0);
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("fps_limit", Some(value)) | ("limit", Some(value)) => match value.parse::<f64>() {
+            Ok(n) if n >= 0.0 && n <= 1000.0 && n.is_finite() => {
+                control.limit.set(n);
+                control.version += 1;
+                format!("ok {}", control.status())
+            }
+            _ => "error: fps_limit must be a number 0-1000, 'off' or 'next'".into(),
+        },
+        ("fps_limit", None) | ("limit", None) => format!("ok {}", control.status()),
+        ("vsync", Some(value)) => {
+            if let Some(mode) = map_present_mode(value) {
+                control.vk_present_mode = Some(mode.to_string());
+                control.vk_vsync = None;
+                control.version += 1;
+                format!("ok {}", control.status())
+            } else {
+                "error: vsync must be off, on, mailbox, adaptive, immediate, fifo or fifo_relaxed".into()
+            }
+        }
+        ("gl_vsync", Some(value)) => match value.parse::<i32>() {
+            Ok(n) if (-1..=16).contains(&n) => {
+                control.gl_vsync = Some(n);
+                control.version += 1;
+                format!("ok {}", control.status())
+            }
+            _ => "error: gl_vsync must be -1..16 (-1 adaptive, 0 off, 1 on, n sync to refresh/n)".into(),
+        },
         ("reload", _) => {
             let (config, errors) = load_layered_config();
             let options = HudOptions::from_config(&config);
@@ -290,3 +453,99 @@ pub fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> Stri
     }
 }
 
+
+/// Maps a friendly vsync name (or MangoHud's Vulkan numbers) to a Vulkan
+/// present mode name.
+pub fn map_present_mode(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "1" | "immediate" | "immediate_khr" => Some("IMMEDIATE_KHR"),
+        "on" | "3" | "fifo" | "fifo_khr" => Some("FIFO_KHR"),
+        "mailbox" | "2" | "mailbox_khr" => Some("MAILBOX_KHR"),
+        "adaptive" | "0" | "fifo_relaxed" | "fifo_relaxed_khr" => Some("FIFO_RELAXED_KHR"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_limit_list_and_cycle() {
+        let config = Config::parse("fps_limit=60,30+0\nfps_limit_method=early\n").unwrap();
+        let mut limit = LimitSettings::parse(&config);
+        assert!(limit.enabled);
+        assert!(!limit.late);
+        assert_eq!(limit.values, vec![60.0, 30.0, 0.0]);
+        assert_eq!(limit.current(), 60.0);
+        limit.cycle();
+        assert_eq!(limit.current(), 30.0);
+        limit.cycle();
+        assert_eq!(limit.current(), 0.0);
+        limit.cycle();
+        assert_eq!(limit.current(), 60.0);
+    }
+
+    #[test]
+    fn fps_limit_set_and_off() {
+        let mut limit = LimitSettings::default();
+        assert_eq!(limit.current(), 0.0);
+        limit.set(45.0);
+        assert_eq!(limit.current(), 45.0);
+        assert_eq!(limit.values, vec![45.0]);
+        limit.set(45.0);
+        assert_eq!(limit.current(), 45.0);
+        limit.set(0.0);
+        assert_eq!(limit.current(), 0.0);
+        assert!(!limit.enabled);
+        // No config -> unlimited, late is the default method
+        assert!(LimitSettings::default().late);
+        // A list whose first entry is 0 starts unlimited
+        let mut off = LimitSettings::parse(&Config::parse("fps_limit=0,60\n").unwrap());
+        assert_eq!(off.current(), 0.0);
+        off.cycle();
+        assert_eq!(off.current(), 60.0);
+    }
+
+    #[test]
+    fn vsync_mapping() {
+        let mut control = Control::from_options(HudOptions::default(), 2);
+        assert_eq!(control.vulkan_present_mode(), None);
+        assert_eq!(control.gl_swap_interval(), None);
+        control.apply_runtime_config(&Config::parse("vsync=1\ngl_vsync=0\n").unwrap());
+        assert_eq!(control.vulkan_present_mode(), Some("IMMEDIATE_KHR"));
+        assert_eq!(control.gl_swap_interval(), Some(0));
+        control.apply_runtime_config(&Config::parse("vsync=3\n").unwrap());
+        assert_eq!(control.vulkan_present_mode(), Some("FIFO_KHR"));
+        control.apply_runtime_config(&Config::parse("vsync=2\n").unwrap());
+        assert_eq!(control.vulkan_present_mode(), Some("MAILBOX_KHR"));
+        control.apply_runtime_config(&Config::parse("vsync=0\n").unwrap());
+        assert_eq!(control.vulkan_present_mode(), Some("FIFO_RELAXED_KHR"));
+        // explicit name wins over the numeric vsync
+        control.apply_runtime_config(&Config::parse("vsync=1\nvulkan_present_mode=mailbox_khr\n").unwrap());
+        assert_eq!(control.vulkan_present_mode(), Some("MAILBOX_KHR"));
+        assert_eq!(map_present_mode("off"), Some("IMMEDIATE_KHR"));
+        assert_eq!(map_present_mode("adaptive"), Some("FIFO_RELAXED_KHR"));
+        assert_eq!(map_present_mode("bogus"), None);
+    }
+
+    #[test]
+    fn control_commands() {
+        let control = Arc::new(Mutex::new(Control::from_options(HudOptions::default(), 2)));
+        let reply = handle_control_command(&control, "fps_limit next");
+        assert!(reply.starts_with("ok "));
+        // no list configured: next is a no-op
+        assert!(reply.contains("fps_limit=0"));
+        let reply = handle_control_command(&control, "fps_limit 45");
+        assert!(reply.contains("fps_limit=45"), "{reply}");
+        let reply = handle_control_command(&control, "fps_limit off");
+        assert!(reply.contains("fps_limit=0"), "{reply}");
+        let reply = handle_control_command(&control, "fps_limit nope");
+        assert!(reply.starts_with("error:"));
+        let reply = handle_control_command(&control, "vsync mailbox");
+        assert!(reply.contains("vsync=MAILBOX_KHR"), "{reply}");
+        let reply = handle_control_command(&control, "gl_vsync 0");
+        assert!(reply.starts_with("ok "));
+        assert_eq!(control.lock().unwrap().gl_swap_interval(), Some(0));
+    }
+}
