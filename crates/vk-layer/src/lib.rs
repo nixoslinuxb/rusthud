@@ -331,7 +331,9 @@ fn log_enabled() -> bool {
 
 fn log(message: &str) {
     if log_enabled() {
-        eprintln!("rusthud[vk]: {message}");
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        let t = T0.get_or_init(std::time::Instant::now).elapsed();
+        eprintln!("rusthud[vk] [{:7.2}s]: {message}", t.as_secs_f64());
     }
 }
 
@@ -996,6 +998,50 @@ unsafe fn draw_hud(
         }
     }
 
+    let test_mode: u32 = std::env::var("RUSTHUD_TEST_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if test_mode == 1 {
+        // No-op submit only: does submitting on the game's queue itself break it?
+        if overlay.command_pool.is_null() {
+            let mut cmd_pool_ci = vk::CommandPoolCreateInfo::default();
+            cmd_pool_ci.queue_family_index = overlay.queue_family;
+            cmd_pool_ci.flags = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER;
+            let mut pool = vk::CommandPool::null();
+            if (fns.create_command_pool)(device, &cmd_pool_ci, std::ptr::null(), &mut pool) != vk::Result::SUCCESS { return false; }
+            let mut cmd_alloc = vk::CommandBufferAllocateInfo::default();
+            cmd_alloc.command_pool = pool;
+            cmd_alloc.level = vk::CommandBufferLevel::PRIMARY;
+            cmd_alloc.command_buffer_count = 1;
+            let mut buffer = vk::CommandBuffer::null();
+            if (fns.allocate_command_buffers)(device, &cmd_alloc, &mut buffer) != vk::Result::SUCCESS {
+                (fns.destroy_command_pool)(device, pool, std::ptr::null());
+                return false;
+            }
+            let mut fence_ci = vk::FenceCreateInfo::default();
+            fence_ci.flags = vk::FenceCreateFlags::SIGNALED;
+            let mut fence = vk::Fence::null();
+            if (fns.create_fence)(device, &fence_ci, std::ptr::null(), &mut fence) != vk::Result::SUCCESS {
+                (fns.destroy_command_pool)(device, pool, std::ptr::null());
+                return false;
+            }
+            overlay.command_pool = pool;
+            overlay.command_buffer = buffer;
+            overlay.fence = fence;
+        }
+        let wr = (fns.wait_for_fences)(device, 1, &overlay.fence, vk::TRUE, 1_000_000_000);
+        if wr != vk::Result::SUCCESS { log(&format!("noop fence wait: {:?}", wr)); }
+        let _ = (fns.reset_fences)(device, 1, &overlay.fence);
+        let _ = (fns.reset_command_pool)(device, overlay.command_pool, vk::CommandPoolResetFlags::empty());
+        let mut begin = vk::CommandBufferBeginInfo::default();
+        begin.flags = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
+        if (fns.begin_command_buffer)(overlay.command_buffer, &begin) != vk::Result::SUCCESS { return false; }
+        if (fns.end_command_buffer)(overlay.command_buffer) != vk::Result::SUCCESS { return false; }
+        let cmd_buffers = [overlay.command_buffer];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
+        let sr = (fns.queue_submit)(queue, 1, &submit, overlay.fence);
+        if sr != vk::Result::SUCCESS { log(&format!("noop queue_submit: {:?}", sr)); }
+        return sr == vk::Result::SUCCESS;
+    }
+
     // Refresh the canvas at most every HUD_REFRESH_NS; between refreshes the
     // previous texture is reused and only the quad is drawn.
     let refresh = overlay.last_draw_ns == 0 || frame_ts_ns.saturating_sub(overlay.last_draw_ns) >= HUD_REFRESH_NS;
@@ -1069,7 +1115,10 @@ unsafe fn draw_hud(
     }
 
     // Wait for the previous frame's HUD submit before reusing the structures.
-    let _ = (fns.wait_for_fences)(device, 1, &overlay.fence, vk::TRUE, 1_000_000_000);
+    let wr = (fns.wait_for_fences)(device, 1, &overlay.fence, vk::TRUE, 1_000_000_000);
+    if wr != vk::Result::SUCCESS {
+        log(&format!("overlay fence wait: {:?}", wr));
+    }
     let _ = (fns.reset_fences)(device, 1, &overlay.fence);
     let _ = (fns.reset_command_pool)(device, overlay.command_pool, vk::CommandPoolResetFlags::empty());
 
@@ -1225,7 +1274,11 @@ unsafe fn draw_hud(
 
     let cmd_buffers = [cmd];
     let submit = vk::SubmitInfo::default().command_buffers(&cmd_buffers);
-    (fns.queue_submit)(queue, 1, &submit, overlay.fence) == vk::Result::SUCCESS
+    let sr = (fns.queue_submit)(queue, 1, &submit, overlay.fence);
+    if sr != vk::Result::SUCCESS {
+        log(&format!("overlay queue_submit: {:?}", sr));
+    }
+    sr == vk::Result::SUCCESS
 }
 
 unsafe fn destroy_overlay(device: vk::Device, state: &DeviceState, mut overlay: SwapchainOverlay) {
@@ -1460,12 +1513,15 @@ unsafe extern "system" fn rusthud_create_swapchain(
     let Some(next_gdpa) = next_gdpa else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    {
-        static LOGGED: OnceLock<()> = OnceLock::new();
-        if LOGGED.set(()).is_ok() {
-            log(&format!("vkCreateSwapchainKHR hooked (pid {})", std::process::id()));
-        }
-    }
+    log(&format!("vkCreateSwapchainKHR pid {} fmt {:?} extent {}x{} images {} present {:?} usage {:?} old {:?}",
+        std::process::id(),
+        create_info.as_ref().map(|c| c.image_format),
+        create_info.as_ref().map(|c| c.image_extent.width).unwrap_or(0),
+        create_info.as_ref().map(|c| c.image_extent.height).unwrap_or(0),
+        create_info.as_ref().map(|c| c.min_image_count).unwrap_or(0),
+        create_info.as_ref().map(|c| c.present_mode),
+        create_info.as_ref().map(|c| c.image_usage),
+        create_info.as_ref().map(|c| c.old_swapchain)));
     let next = transmute_proc::<vk::PFN_vkCreateSwapchainKHR>(next_gdpa(device, c"vkCreateSwapchainKHR".as_ptr()));
     let Some(next) = next else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -1511,6 +1567,10 @@ unsafe extern "system" fn rusthud_create_swapchain(
     if result != vk::Result::SUCCESS || swapchain.is_null() {
         return result;
     }
+    let mode: u32 = std::env::var("RUSTHUD_TEST_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if mode >= 3 {
+        return result;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // HUD control and font are loaded the first time a swapchain appears;
         // the overlay itself is built even when the HUD starts hidden, so a
@@ -1554,6 +1614,7 @@ unsafe extern "system" fn rusthud_create_swapchain(
             log("vkGetSwapchainImagesKHR is unavailable");
             return;
         };
+        log(&format!("build_overlay family {family} fmt {:?} extent {}x{}", format, extent.width, extent.height));
         let overlay = build_overlay(device, &device_state, *swapchain, get_images, format, extent, family, options, font, control);
         match overlay {
             Some(overlay) => {
@@ -1572,6 +1633,7 @@ unsafe extern "system" fn rusthud_destroy_swapchain(
     swapchain: vk::SwapchainKHR,
     allocator: *const vk::AllocationCallbacks<'_>,
 ) {
+    log(&format!("vkDestroySwapchainKHR pid {} sc {:?}", std::process::id(), swapchain.as_raw()));
     let (device_state, overlay) = match layer_state().lock() {
         Ok(mut state) => (
             state.devices.get(&device.as_raw()).cloned(),
@@ -1682,7 +1744,8 @@ unsafe extern "system" fn rusthud_queue_present(
                             if let Some(family) = family {
                                 overlay.queue_family = family;
                             }
-                            if overlay.device == queue_device_raw {
+                            let mode: u32 = std::env::var("RUSTHUD_TEST_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            if overlay.device == queue_device_raw && mode < 2 {
                                 if let Some(ts) = now_monotonic_ns() {
                                     let _ = draw_hud(queue_device(overlay), dev, overlay, queue, image_index, ts);
                                 }
@@ -1701,6 +1764,14 @@ unsafe extern "system" fn rusthud_queue_present(
         let c = control.lock().unwrap_or_else(|p| p.into_inner());
         (c.limit.current(), c.limit.late)
     };
+    {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 3 {
+            log(&format!("present #{n} queue {:?} queue_device {:?} queue_family {:?}", queue.as_raw(), queue_device_raw,
+                layer_state().lock().ok().and_then(|s| s.queues.get(&queue.as_raw()).map(|(_, f)| *f))));
+        }
+    }
     let now = now_monotonic_ns().unwrap_or(0);
     let target = limit_target(limit_fps, now);
     let mut paced = false;
@@ -1711,6 +1782,16 @@ unsafe extern "system" fn rusthud_queue_present(
         paced = true;
     }
     let result = next(queue, present_info);
+    if result != vk::Result::SUCCESS && result != vk::Result::SUBOPTIMAL_KHR {
+        log(&format!("game present: {:?} image {}", result, if present_info.is_null() { 999 } else { *(*present_info).p_image_indices }));
+    }
+    if result == vk::Result::SUBOPTIMAL_KHR {
+        static SUB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SUB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if log_enabled() && (n < 5 || n % 1000 == 0) {
+            log(&format!("game present SUBOPTIMAL #{}", n));
+        }
+    }
     if let Some(target) = target {
         if limit_late {
             let after = now_monotonic_ns().unwrap_or(now);

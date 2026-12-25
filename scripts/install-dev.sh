@@ -10,9 +10,13 @@ cargo build --release --offline --workspace
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 lib="$data/rusthud/libvulkan_rusthud.so"
 gl="$data/rusthud/librusthud_gl.so"
-install -d -m 0755 "$data/rusthud/lib32" "$data/vulkan/implicit_layer.d" "$HOME/.local/bin"
+install -d -m 0755 "$data/rusthud/lib32" "$data/rusthud/lib" "$data/rusthud/lib64" "$data/vulkan/implicit_layer.d" "$HOME/.local/bin"
 install -m 0755 target/release/libvulkan_rusthud.so "$lib"
 install -m 0755 target/release/librusthud_gl.so "$gl"
+# $LIB expansion targets (glibc x86_64: lib/ for 64-bit, lib32/ for 32-bit;
+# lib64/ is kept for distributions that expand $LIB to lib64).
+ln -sf ../librusthud_gl.so "$data/rusthud/lib/librusthud_gl.so"
+ln -sf ../librusthud_gl.so "$data/rusthud/lib64/librusthud_gl.so"
 sed "s|@LIB@|$lib|" data/rusthud.x86_64.json.in > "$data/vulkan/implicit_layer.d/rusthud.x86_64.json"
 chmod 0644 "$data/vulkan/implicit_layer.d/rusthud.x86_64.json"
 install -m 0755 target/release/rusthud "$HOME/.local/bin/rusthud"

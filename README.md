@@ -129,6 +129,20 @@ The layer is enabled when `RUSTHUD=1` is set (and disabled by
 `RUSTHUD_DISABLE=1`). Vulkan applications pick it up automatically from the
 environment; no launch options are needed.
 
+## Steam: native games and Proton games
+
+Steam itself decides the runtime: a game that ships a Linux build is started
+natively (unless Properties → Compatibility forces a Proton), and a
+Windows-only game is run through the compatibility tool selected in
+**Settings → Compatibility → Enable Steam Play for all other titles** (or the
+per-game **Force the use of a specific Steam Play compatibility tool**).
+`rusthud %command%` (or `rusthud run -- %command%`) in a game's launch options
+works for both cases without changes: it sets `RUSTHUD=1` (Vulkan layer) and
+preloads the OpenGL shim through `$LIB` (`lib/` for 64-bit, `lib32/` for
+32-bit processes), so a native 64-bit game, a native 32-bit game and Steam's
+Proton wrapper (which spawns 64- and 32-bit Wine processes) all pick the right
+library. For Vulkan-only games `RUSTHUD=1 %command%` alone is enough.
+
 ## Proton, Wine and Steam (tested matrix)
 
 - **Vulkan games under Proton (Steam / Heroic / umu)**: nothing to do beyond
@@ -143,7 +157,10 @@ environment; no launch options are needed.
   ordinary `LD_PRELOAD` interposition. The OpenGL shim therefore also
   interposes `dlsym` and redirects the GLX/EGL entry points; start the game
   with `LD_PRELOAD=~/.local/share/rusthud/librusthud_gl.so RUSTHUD=1
-  %command%` (or `rusthud %command%`).
+  %command%` (or `rusthud %command%`, which also works for native Linux
+  games and for Steam's Proton launch wrapper: the shim is preloaded through
+  glibc's `$LIB` token so 64-bit and 32-bit processes each load the right
+  `lib/` (or `lib64/`) and `lib32/` copy).
 - Tested so far: DOOM 3 (Heroic, Proton-CachyOS, OpenGL 64-bit): counted at
   ~144 FPS, HUD with colours/outline/rounded corners drawn, `rusthud ctl`
   (preset, log on/off, CSV with system columns + summary) and the summary

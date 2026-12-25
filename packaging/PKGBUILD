@@ -44,6 +44,9 @@ package() {
   install -Dm0755 target/release/rusthud-editor "$pkgdir/usr/bin/rusthud-editor"
   install -Dm0755 target/release/libvulkan_rusthud.so "$pkgdir/usr/lib/rusthud/libvulkan_rusthud.so"
   install -Dm0755 target/release/librusthud_gl.so "$pkgdir/usr/lib/rusthud/librusthud_gl.so"
+  install -d "$pkgdir/usr/lib/rusthud/lib" "$pkgdir/usr/lib/rusthud/lib64"
+  ln -s ../librusthud_gl.so "$pkgdir/usr/lib/rusthud/lib/librusthud_gl.so"
+  ln -s ../librusthud_gl.so "$pkgdir/usr/lib/rusthud/lib64/librusthud_gl.so"
   install -Dm0644 data/rusthud.conf.example "$pkgdir/usr/share/rusthud/rusthud.conf"
   mkdir -p "$pkgdir/usr/share/vulkan/implicit_layer.d"
   sed "s|@LIB@|/usr/lib/rusthud/libvulkan_rusthud.so|" data/rusthud.x86_64.json.in \

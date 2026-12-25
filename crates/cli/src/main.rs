@@ -65,8 +65,16 @@ fn main() {
         Some("editor") => cmd_editor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some(other) => {
-            eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
-            2
+            // Wrapper form (`rusthud %command%` in Steam launch options): if
+            // the first word is an executable on PATH (or a path), run it as
+            // `rusthud run -- ...`; otherwise it was a mistyped command.
+            let runnable = other.contains('/') || resolve_program(other).is_some();
+            if runnable {
+                cmd_run(&args)
+            } else {
+                eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
+                2
+            }
         }
     };
     std::process::exit(code);
@@ -247,27 +255,31 @@ fn cmd_watch(args: &[String]) -> i32 {
     }
 }
 
-fn gl_shim_path(program: &str) -> Option<PathBuf> {
+/// The LD_PRELOAD path for the OpenGL shim.
+///
+/// The installed layout has `lib/` (and `lib64/`) plus `lib32/` copies of
+/// `librusthud_gl.so`; glibc's loader expands `$LIB` in LD_PRELOAD to `lib`
+/// in a 64-bit process and `lib32` in a 32-bit one. One value therefore works
+/// for native games of either class and for Proton/Wine wrappers, which are
+/// scripts that spawn both 64-bit and 32-bit processes.
+fn gl_shim_preload() -> Option<String> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    // Pick the shim matching the program's ELF class: a 32-bit game cannot
-    // load the 64-bit library (and the loader skips the wrong one noisily).
-    let is_32 = std::fs::read(program)
-        .ok()
-        .filter(|bytes| bytes.len() > 4 && &bytes[..4] == b"\x7fELF")
-        .map(|bytes| bytes[4] == 1)
-        .unwrap_or(false);
-    let candidate = if is_32 {
-        data.join("rusthud").join("lib32").join("librusthud_gl.so")
-    } else {
-        data.join("rusthud").join("librusthud_gl.so")
-    };
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    let base = data.join("rusthud");
+    let has_64 = base.join("lib/librusthud_gl.so").is_file() || base.join("lib64/librusthud_gl.so").is_file();
+    let has_32 = base.join("lib32/librusthud_gl.so").is_file();
+    if has_64 && has_32 {
+        // glibc expands $LIB to `lib` (x86_64) or `lib32` (i386); both
+        // directories contain the shim.
+        return Some(format!("{}/$LIB/librusthud_gl.so", base.display()));
     }
+    // Older/partial installs: plain 64-bit library when it exists.
+    let plain = base.join("librusthud_gl.so");
+    if plain.is_file() {
+        return Some(plain.display().to_string());
+    }
+    None
 }
 
 /// Resolves a command name through PATH (for the ELF-class probe).
@@ -296,14 +308,14 @@ fn cmd_run(args: &[String]) -> i32 {
     // the program uses neither API.
     let mut cmd = Command::new(command);
     cmd.args(rest).env("RUSTHUD", "1");
-    let program_path = resolve_program(command);
-    if let Some(gl) = program_path.as_deref().and_then(|p| gl_shim_path(&p.to_string_lossy())) {
+    let _ = resolve_program(command);
+    if let Some(gl) = gl_shim_preload() {
         let previous = std::env::var("LD_PRELOAD").unwrap_or_default();
-        if !previous.split(':').any(|p| p == gl.to_string_lossy()) {
+        if !previous.split(':').any(|p| p == gl || p.ends_with("/librusthud_gl.so")) {
             let value = if previous.is_empty() {
-                gl.to_string_lossy().to_string()
+                gl.clone()
             } else {
-                format!("{}:{previous}", gl.to_string_lossy())
+                format!("{gl}:{previous}")
             };
             cmd.env("LD_PRELOAD", value);
         }
