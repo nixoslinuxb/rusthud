@@ -46,16 +46,29 @@ pub const DIR_NAME: &str = "rusthud";
 /// matters inside Steam's Linux Runtime container, where `$XDG_RUNTIME_DIR`
 /// may not exist even though `$HOME` is shared with the desktop.
 pub fn runtime_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+    let mut runtime = Vec::new();
+    let mut cache = Vec::new();
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
-            dirs.push(PathBuf::from(dir).join(DIR_NAME));
+            runtime.push(PathBuf::from(dir).join(DIR_NAME));
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".cache").join(DIR_NAME));
+        cache.push(PathBuf::from(home).join(".cache").join(DIR_NAME));
     }
-    dirs
+    // Steam's pressure-vessel container (Steam Linux Runtime / Proton) gives
+    // the game a private /run/user, so a ring in $XDG_RUNTIME_DIR would never
+    // be seen by the host's `rusthud stats`, the editor or Omarchy Remote.
+    // $HOME/.cache is shared with the host, so prefer it inside a container.
+    let in_container = std::env::var_os("PRESSURE_VESSEL_RUNTIME").is_some()
+        || std::env::var("container").map(|v| v.contains("pressure-vessel")).unwrap_or(false);
+    if in_container {
+        cache.extend(runtime);
+        cache
+    } else {
+        runtime.extend(cache);
+        runtime
+    }
 }
 
 /// File name of the ring for one process.
@@ -115,6 +128,9 @@ pub fn cleanup_stale(keep_pid: u32) {
                 if let Some(pid_text) = pid_text {
                     if let Ok(pid) = pid_text.parse::<u32>() {
                         if pid != keep_pid && !pid_alive(pid) {
+                            if std::env::var_os("RUSTHUD_LOG").is_some() {
+                                eprintln!("rusthud[core]: removing stale {} (keep {keep_pid})", entry.path().display());
+                            }
                             let _ = fs::remove_file(entry.path());
                         }
                     }

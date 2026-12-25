@@ -129,6 +129,31 @@ The layer is enabled when `RUSTHUD=1` is set (and disabled by
 `RUSTHUD_DISABLE=1`). Vulkan applications pick it up automatically from the
 environment; no launch options are needed.
 
+## Proton, Wine and Steam (tested matrix)
+
+- **Vulkan games under Proton (Steam / Heroic / umu)**: nothing to do beyond
+  `RUSTHUD=1`. The implicit layer is loaded inside the Steam Linux Runtime
+  container and works with DXVK/vkd3d presenting through Wine's Vulkan. Because
+  pressure-vessel gives the game a private `/run/user`, the frame ring is
+  written to the shared `~/.cache/rusthud/fps-<pid>.bin` in containers; the
+  host `rusthud stats`, `rusthud ctl`, the editor and Omarchy Remote read it
+  from there.
+- **OpenGL games under Proton/Wine**: Wine's `winex11` loads `libGL` with
+  `dlopen` and resolves `glXGetProcAddressARB` from that handle, which bypasses
+  ordinary `LD_PRELOAD` interposition. The OpenGL shim therefore also
+  interposes `dlsym` and redirects the GLX/EGL entry points; start the game
+  with `LD_PRELOAD=~/.local/share/rusthud/librusthud_gl.so RUSTHUD=1
+  %command%` (or `rusthud %command%`).
+- Tested so far: DOOM 3 (Heroic, Proton-CachyOS, OpenGL 64-bit): counted at
+  ~144 FPS, HUD with colours/outline/rounded corners drawn, `rusthud ctl`
+  (preset, log on/off, CSV with system columns + summary) and the summary
+  worked. Wolfenstein II: The New Colossus (Steam, Proton Experimental, Vulkan
+  64-bit, fullscreen 3440x1440): HUD drawn, FPS counted, `rusthud ctl
+  fps_limit 60` held 60.0 FPS and `fps_limit off` returned to ~787 FPS, HUD
+  toggle worked. BioShock Infinite (32-bit, Steam) did not start under the
+  current Steam setup (exits before its window, no rusthud involvement); eFootball
+  and the remaining titles are untested so far.
+
 ## Use
 
 ```bash

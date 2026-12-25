@@ -352,8 +352,12 @@ fn record_present() -> Option<u64> {
         let name = rusthud_core::ring_file_name(pid);
         for dir in rusthud_core::runtime_dirs() {
             let path = dir.join(&name);
-            if let Ok(writer) = RingWriter::create(&path, pid, rusthud_core::DEFAULT_CAPACITY) {
-                return Some(writer);
+            match RingWriter::create(&path, pid, rusthud_core::DEFAULT_CAPACITY) {
+                Ok(writer) => {
+                    log(&format!("ring {}", path.display()));
+                    return Some(writer);
+                }
+                Err(error) => log(&format!("ring {} failed: {error}", path.display())),
             }
         }
         None
@@ -1456,6 +1460,12 @@ unsafe extern "system" fn rusthud_create_swapchain(
     let Some(next_gdpa) = next_gdpa else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        if LOGGED.set(()).is_ok() {
+            log(&format!("vkCreateSwapchainKHR hooked (pid {})", std::process::id()));
+        }
+    }
     let next = transmute_proc::<vk::PFN_vkCreateSwapchainKHR>(next_gdpa(device, c"vkCreateSwapchainKHR".as_ptr()));
     let Some(next) = next else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -1631,6 +1641,12 @@ unsafe extern "system" fn rusthud_queue_present(
     queue: vk::Queue,
     present_info: *const vk::PresentInfoKHR<'_>,
 ) -> vk::Result {
+    {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        if LOGGED.set(()).is_ok() {
+            log(&format!("vkQueuePresentKHR hooked (pid {})", std::process::id()));
+        }
+    }
     let (next, device_state, queue_device_raw) = {
         match layer_state().lock() {
             Ok(state) => {
