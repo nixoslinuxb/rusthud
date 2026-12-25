@@ -129,30 +129,30 @@ impl GlFns {
         let egl_handle = lib_handle(&["libEGL.so.1", "libEGL.so"]);
         let gl_handle = lib_handle(&["libGL.so.1", "libGL.so", "libOpenGL.so.0", "libGLX.so.0"]);
         let egl_get: Option<unsafe extern "C" fn(*const c_char) -> *const c_void> = {
-            let mut p = libc::dlsym(libc::RTLD_DEFAULT, c"eglGetProcAddress".as_ptr());
+            let mut p = real_dlsym(libc::RTLD_DEFAULT, c"eglGetProcAddress".as_ptr());
             if p.is_null() && !egl_handle.is_null() {
-                p = libc::dlsym(egl_handle, c"eglGetProcAddress".as_ptr());
+                p = real_dlsym(egl_handle, c"eglGetProcAddress".as_ptr());
             }
             if p.is_null() { None } else { Some(std::mem::transmute_copy::<*mut c_void, unsafe extern "C" fn(*const c_char) -> *const c_void>(&p)) }
         };
         let glx_get: Option<unsafe extern "C" fn(*const c_char) -> *const c_void> = {
-            let mut p = libc::dlsym(libc::RTLD_DEFAULT, c"glXGetProcAddress".as_ptr());
+            let mut p = real_dlsym(libc::RTLD_DEFAULT, c"glXGetProcAddress".as_ptr());
             if p.is_null() && !gl_handle.is_null() {
-                p = libc::dlsym(gl_handle, c"glXGetProcAddress".as_ptr());
+                p = real_dlsym(gl_handle, c"glXGetProcAddress".as_ptr());
                 if p.is_null() {
-                    p = libc::dlsym(gl_handle, c"glXGetProcAddressARB".as_ptr());
+                    p = real_dlsym(gl_handle, c"glXGetProcAddressARB".as_ptr());
                 }
             }
             if p.is_null() { None } else { Some(std::mem::transmute_copy::<*mut c_void, unsafe extern "C" fn(*const c_char) -> *const c_void>(&p)) }
         };
         let get = |name: &str| -> Option<*const c_void> {
             let cname = CString::new(name).ok()?;
-            let mut sym = libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) as *const c_void;
+            let mut sym = real_dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) as *const c_void;
             if !sym.is_null() {
                 return Some(sym);
             }
             if !gl_handle.is_null() {
-                sym = libc::dlsym(gl_handle, cname.as_ptr()) as *const c_void;
+                sym = real_dlsym(gl_handle, cname.as_ptr()) as *const c_void;
                 if !sym.is_null() {
                     return Some(sym);
                 }
@@ -665,7 +665,7 @@ type GlxSwapBuffersFn = unsafe extern "C" fn(*mut c_void, u64);
 
 fn real_symbol<T>(name: &CStr) -> Option<T> {
     unsafe {
-        let mut sym = libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) as *const c_void;
+        let mut sym = real_dlsym(libc::RTLD_NEXT, name.as_ptr()) as *const c_void;
         if sym.is_null() {
             // When the app loads libEGL/libGL privately, RTLD_NEXT may not see
             // them either; look in the already-loaded libraries directly.
@@ -674,7 +674,7 @@ fn real_symbol<T>(name: &CStr) -> Option<T> {
                 if handle.is_null() {
                     continue;
                 }
-                sym = libc::dlsym(handle, name.as_ptr()) as *const c_void;
+                sym = real_dlsym(handle, name.as_ptr()) as *const c_void;
                 if !sym.is_null() {
                     break;
                 }
@@ -845,18 +845,66 @@ pub unsafe extern "C" fn glXGetProcAddress(name: *const c_char) -> *const c_void
     glXGetProcAddressARB(name)
 }
 
+/// The real dlsym, bypassing this library's own interposer (used internally
+/// so resolving the functions we wrap never loops back into `dlsym`).
+unsafe fn real_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    type DlsymFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    static REAL: OnceLock<usize> = OnceLock::new();
+    let real = *REAL.get_or_init(|| {
+        let ptr = libc::dlvsym(libc::RTLD_NEXT, c"dlsym".as_ptr(), c"GLIBC_2.2.5".as_ptr());
+        if ptr.is_null() {
+            libc::dlvsym(libc::RTLD_NEXT, c"dlsym".as_ptr(), c"GLIBC_2.34".as_ptr()) as usize
+        } else {
+            ptr as usize
+        }
+    });
+    if real == 0 {
+        return std::ptr::null_mut();
+    }
+    let real: DlsymFn = std::mem::transmute(real);
+    real(handle, symbol)
+}
+
+/// dlsym interposition: Wine (and some engines) `dlopen`s libGL/libEGL and
+/// resolves symbols from that specific handle, which bypasses normal symbol
+/// interposition. Redirect the entry points we wrap so a game under
+/// Proton/Wine is still counted and still gets the HUD. Every other lookup
+/// goes straight to the real dlsym.
+#[no_mangle]
+pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    if !symbol.is_null() {
+        if let Ok(name) = CStr::from_ptr(symbol).to_str() {
+            let replacement: *mut c_void = match name {
+                "glXSwapBuffers" => glXSwapBuffers as *mut c_void,
+                "glXGetProcAddress" => glXGetProcAddress as *mut c_void,
+                "glXGetProcAddressARB" => glXGetProcAddressARB as *mut c_void,
+                "eglSwapBuffers" => eglSwapBuffers as *mut c_void,
+                "eglSwapBuffersWithDamageKHR" => eglSwapBuffersWithDamageKHR as *mut c_void,
+                "eglSwapBuffersWithDamageEXT" => eglSwapBuffersWithDamageEXT as *mut c_void,
+                "eglSwapInterval" => eglSwapInterval as *mut c_void,
+                "eglGetProcAddress" => eglGetProcAddress as *mut c_void,
+                _ => std::ptr::null_mut(),
+            };
+            if !replacement.is_null() {
+                return replacement;
+            }
+        }
+    }
+    real_dlsym(handle, symbol)
+}
+
 /// The next definition in the search order (skipping this library), looked up
 /// with RTLD_NEXT; falls back to the loaded lib's exported symbol.
 fn real_symbol_next_ref(name: &CStr) -> Option<EglGetProcAddressFn> {
     unsafe {
-        let mut sym = libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) as *const c_void;
+        let mut sym = real_dlsym(libc::RTLD_NEXT, name.as_ptr()) as *const c_void;
         if sym.is_null() {
             for lib in [c"libEGL.so.1", c"libGL.so.1"] {
                 let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY | libc::RTLD_NOLOAD);
                 if handle.is_null() {
                     continue;
                 }
-                sym = libc::dlsym(handle, name.as_ptr()) as *const c_void;
+                sym = real_dlsym(handle, name.as_ptr()) as *const c_void;
                 if !sym.is_null() {
                     break;
                 }
