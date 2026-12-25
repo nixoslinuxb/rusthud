@@ -16,6 +16,10 @@ install -m 0755 target/release/librusthud_gl.so "$gl"
 sed "s|@LIB@|$lib|" data/rusthud.x86_64.json.in > "$data/vulkan/implicit_layer.d/rusthud.x86_64.json"
 chmod 0644 "$data/vulkan/implicit_layer.d/rusthud.x86_64.json"
 install -m 0755 target/release/rusthud "$HOME/.local/bin/rusthud"
+if [ -x target/release/rusthud-editor ]; then
+    install -m 0755 target/release/rusthud-editor "$HOME/.local/bin/rusthud-editor"
+    echo "installed editor: $HOME/.local/bin/rusthud-editor"
+fi
 echo "installed layer: $data/vulkan/implicit_layer.d/rusthud.x86_64.json -> $lib"
 echo "installed shim:  $gl"
 echo "installed CLI:   $HOME/.local/bin/rusthud"

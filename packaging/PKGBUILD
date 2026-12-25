@@ -12,7 +12,7 @@ arch=('x86_64')
 url="https://github.com/nixoslinuxb/rusthud"
 license=('MIT')
 depends=('glibc')
-makedepends=('cargo' 'git' 'glslc' 'lib32-glibc')
+makedepends=('cargo' 'git' 'glslc' 'lib32-glibc' 'wayland' 'libxkbcommon')
 provides=('rusthud')
 conflicts=('rusthud')
 source=("rusthud::git+${url}.git")
@@ -41,6 +41,7 @@ build() {
 package() {
   cd rusthud
   install -Dm0755 target/release/rusthud "$pkgdir/usr/bin/rusthud"
+  install -Dm0755 target/release/rusthud-editor "$pkgdir/usr/bin/rusthud-editor"
   install -Dm0755 target/release/libvulkan_rusthud.so "$pkgdir/usr/lib/rusthud/libvulkan_rusthud.so"
   install -Dm0755 target/release/librusthud_gl.so "$pkgdir/usr/lib/rusthud/librusthud_gl.so"
   install -Dm0644 data/rusthud.conf.example "$pkgdir/usr/share/rusthud/rusthud.conf"

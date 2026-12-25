@@ -22,6 +22,7 @@ USAGE:
     rusthud metrics [--json] [--watch] [--interval MS] [--pid PID]
     rusthud ctl [--pid PID] [--socket FILE] COMMAND [ARGS...]
     rusthud plot [--out FILE.svg] [--title TITLE] LOG.csv|FOLDER...
+    rusthud editor [--config FILE]
     rusthud config [--layered] [FILE]
     rusthud version
     rusthud help
@@ -37,6 +38,8 @@ metrics Print CPU/GPU/RAM/disk/network metrics once (or keep printing with
 ctl     Talk to a running game's control socket: status, hud on|off|toggle,
         preset 0-4, next, prev, position <place>, reload,
         fps_limit <n|off|next>, vsync <mode>, gl_vsync <n>, log on|off|toggle.
+editor  Open the settings window (HUD style, colours, metrics, layout) with a
+        live preview; Save writes rusthud.conf, Save + apply reloads the game.
 plot    Draw one or more CSV logs (written with output_folder in the config)
         into an SVG frametime chart; folders contribute their *.csv files.
 config  Parse a rusthud config file and show what was understood.
@@ -59,6 +62,7 @@ fn main() {
         Some("metrics") => cmd_metrics(&args[1..]),
         Some("ctl") => cmd_ctl(&args[1..]),
         Some("plot") => cmd_plot(&args[1..]),
+        Some("editor") => cmd_editor(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some(other) => {
             eprintln!("rusthud: unknown command {other:?} (try `rusthud help`)");
@@ -454,6 +458,26 @@ fn cmd_ctl(args: &[String]) -> i32 {
     }
     eprintln!("rusthud ctl: no running rusthud process (is the game started with RUSTHUD=1?)");
     1
+}
+
+fn cmd_editor(args: &[String]) -> i32 {
+    // The editor is a separate binary next to the CLI (or the cargo target).
+    let mut exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("rusthud-editor")));
+    if !exe.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+        exe = Some(PathBuf::from("rusthud-editor"));
+    }
+    let Some(exe) = exe else {
+        eprintln!("rusthud editor: cannot locate rusthud-editor");
+        return 1;
+    };
+    let status = std::process::Command::new(exe).args(args).status();
+    match status {
+        Ok(status) => status.code().unwrap_or(0),
+        Err(error) => {
+            eprintln!("rusthud editor: cannot start rusthud-editor: {error}");
+            1
+        }
+    }
 }
 
 fn cmd_plot(args: &[String]) -> i32 {

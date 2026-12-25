@@ -1,7 +1,7 @@
 {
     "file_format_version": "1.0.0",
     "layer": {
-        "name": "VK_LAYER_RUSTHUD_frame_counter",
+        "name": "VK_LAYER_RUSTHUD_frame_counter_x86",
         "type": "GLOBAL",
         "library_path": "@LIB32@",
         "api_version": "1.4.363",

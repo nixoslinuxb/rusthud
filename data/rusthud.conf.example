@@ -31,6 +31,32 @@ font_file=/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf
 # vsync=3
 # gl_vsync=1
 
+# Colours (#RRGGBB or #RRGGBBAA)
+# text_color=#f5f5f5
+# fps_color=#f5f5f5
+# frametime_color=#d2d2d2
+# cpu_color=#82bef0
+# gpu_color=#96dc8c
+# ram_color=#e6be6e
+# io_color=#bea0e6
+# graph_color=#aad782
+# background_color=#0c0e10
+# outline_color=#000000
+# round_corners
+# corner_radius=8
+# text_outline
+# text_outline_thickness=1
+# offset_x=0
+# offset_y=0
+# hud_no_margin
+
+# Keyboard shortcuts (global; needs membership in the `input` group)
+# toggle_hud=F12
+# toggle_preset=F11
+# toggle_fps_limit=F10
+# toggle_logging=F9
+# reload_cfg=Shift+F5
+
 # CSV logging (rusthud plot turns the logs into a chart)
 # output_folder=~/Videos/rusthud
 # output_file=

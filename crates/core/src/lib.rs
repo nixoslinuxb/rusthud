@@ -342,6 +342,35 @@ pub fn now_monotonic_ns() -> Option<u64> {
 }
 
 /// Frame statistics over a time window ending at the newest frame.
+/// Frame statistics of the freshest live ring (for the editor preview).
+pub fn read_newest_stats() -> Option<FrameStats> {
+    let now = now_monotonic_ns()?;
+    let mut best: Option<(u64, FrameStats)> = None;
+    for path in find_ring_files() {
+        let Ok(reader) = RingReader::open(&path) else {
+            continue;
+        };
+        if !pid_alive(reader.pid()) {
+            continue;
+        }
+        let frames = reader.snapshot(reader.capacity() as usize);
+        let Some(newest) = frames.last().copied() else {
+            continue;
+        };
+        // Ignore rings that stopped producing frames (paused or crashed game).
+        if now.saturating_sub(newest) > 2_000_000_000 {
+            continue;
+        }
+        let Some(stats) = stats_from_frames(&frames, 1.0) else {
+            continue;
+        };
+        if best.as_ref().map(|(t, _)| newest > *t).unwrap_or(true) {
+            best = Some((newest, stats));
+        }
+    }
+    best.map(|(_, stats)| stats)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameStats {
     /// Frames per second over the window.

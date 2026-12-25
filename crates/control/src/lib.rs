@@ -2,6 +2,7 @@
 //! config, the user's live toggles (visibility, preset, position, reload) and
 //! the per-process Unix control socket `rusthud ctl` talks to.
 
+pub mod keybinds;
 use rusthud_config::Config;
 use rusthud_log::Logger;
 use rusthud_overlay::{HudFont, HudOptions};
@@ -115,6 +116,10 @@ pub struct Control {
     pub vk_vsync: Option<i64>,
     /// CSV frame logger (`output_folder`, `log_*` keys; toggled via `ctl log`).
     pub logger: Logger,
+    /// Keyboard shortcuts (`toggle_hud=`, `toggle_preset=`, ...).
+    pub keybinds: keybinds::Keybinds,
+    /// Nav button state: reserved for the in-game settings panel.
+    pub panel: bool,
 }
 
 impl Control {
@@ -146,11 +151,14 @@ impl Control {
             vk_present_mode: None,
             vk_vsync: None,
             logger: Logger::with_config(None),
+            keybinds: keybinds::Keybinds::default(),
+            panel: false,
         }
     }
 
     /// Applies the limiter, vsync and logging keys from a parsed config.
     pub fn apply_runtime_config(&mut self, config: &Config) {
+        self.keybinds = keybinds::Keybinds::from_config(config);
         self.limit = LimitSettings::parse(config);
         self.gl_vsync = config.integer("gl_vsync").map(|v| v as i32);
         self.vk_vsync = config.integer("vsync");
@@ -222,6 +230,14 @@ impl Control {
                 "off".to_string()
             },
             self.version,
+        ) + &format!(
+            " offset={},{} corners={} outline={} panel={} keys={}",
+            self.options.offset_x,
+            self.options.offset_y,
+            if self.options.round_corners { 1 } else { 0 },
+            if self.options.text_outline { 1 } else { 0 },
+            if self.panel { 1 } else { 0 },
+            self.keybinds.binds.len()
         )
     }
 }
@@ -264,6 +280,8 @@ pub fn control_for_process() -> (Arc<Mutex<Control>>, Option<HudFont>) {
     *cell = Some(control.clone());
     drop(cell);
     start_control_socket(control.clone());
+    keybinds::start(control.clone());
+    keybinds::start_global();
     (control, font)
 }
 
@@ -345,6 +363,134 @@ pub fn start_control_socket(control: Arc<Mutex<Control>>) {
         .ok();
 }
 
+fn hex(color: [u8; 4]) -> String {
+    format!("#{:02x}{:02x}{:02x}{:02x}", color[0], color[1], color[2], color[3])
+}
+
+fn geometry_line(control: &Control) -> String {
+    let o = &control.options;
+    format!(
+        "position={} margin={} offset_x={} offset_y={} font_size={} compact={} graph={}",
+        o.position.as_str(),
+        o.margin,
+        o.offset_x,
+        o.offset_y,
+        o.font_size,
+        if o.compact { 1 } else { 0 },
+        if o.graph { 1 } else { 0 }
+    )
+}
+
+/// Applies one `set <key> <value>` style command (used by the settings panel
+/// and scripts). Returns an error message for unknown keys or bad values.
+fn set_style_value(control: &mut Control, key: &str, value: &str) -> Result<(), String> {
+    use rusthud_overlay::{parse_color, HudPosition};
+    let number = |value: &str| -> Result<f32, String> {
+        value.parse::<f32>().map_err(|_| format!("{key} needs a number")).and_then(|v| {
+            if v.is_finite() { Ok(v) } else { Err(format!("{key} needs a finite number")) }
+        })
+    };
+    let color = |value: &str| -> Result<[u8; 4], String> {
+        parse_color(value).ok_or_else(|| format!("{key} needs #RRGGBB or #RRGGBBAA"))
+    };
+    let flag = |value: &str| -> Result<bool, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!("{key} needs on/off")),
+        }
+    };
+    let target = &mut control.options;
+    match key {
+        "position" => {
+            let position = HudPosition::parse(Some(value));
+            target.position = position;
+            control.style.position = position;
+        }
+        "font_size" => target.font_size = number(value)?.clamp(8.0, 96.0),
+        "alpha" => target.alpha = number(value)?.clamp(0.0, 1.0),
+        "background_alpha" => target.background_alpha = number(value)?.clamp(0.0, 1.0),
+        "margin" => target.margin = number(value)?.clamp(0.0, 200.0),
+        "offset_x" => target.offset_x = number(value)?.clamp(-10000.0, 10000.0),
+        "offset_y" => target.offset_y = number(value)?.clamp(-10000.0, 10000.0),
+        "round_corners" => target.round_corners = flag(value)?,
+        "corner_radius" => target.corner_radius = number(value)?.clamp(0.0, 500.0),
+        "text_outline" => target.text_outline = flag(value)?,
+        "text_outline_thickness" => target.text_outline_thickness = number(value)?.clamp(1.0, 6.0) as u32,
+        "compact" => target.compact = flag(value)?,
+        "graph" => target.graph = flag(value)?,
+        "text_color" => target.text_color = color(value)?,
+        "fps_color" => target.fps_color = color(value)?,
+        "frametime_color" => target.frametime_color = color(value)?,
+        "cpu_color" => target.cpu_color = color(value)?,
+        "gpu_color" => target.gpu_color = color(value)?,
+        "ram_color" => target.ram_color = color(value)?,
+        "io_color" => target.io_color = color(value)?,
+        "background_color" => target.background_color = color(value)?,
+        "outline_color" => target.outline_color = color(value)?,
+        "accent" | "graph_color" => target.accent = color(value)?,
+        "cpu_load" => target.cpu_load = flag(value)?,
+        "cpu_temp" => target.cpu_temp = flag(value)?,
+        "cpu_mhz" => target.cpu_mhz = flag(value)?,
+        "gpu_load" => target.gpu_load = flag(value)?,
+        "gpu_temp" => target.gpu_temp = flag(value)?,
+        "gpu_power" => target.gpu_power = flag(value)?,
+        "gpu_fan" => target.gpu_fan = flag(value)?,
+        "gpu_clock" => target.gpu_clock = flag(value)?,
+        "gpu_name" => target.gpu_name = flag(value)?,
+        "ram" => target.ram = flag(value)?,
+        "swap" => target.swap = flag(value)?,
+        "disk_io" => target.disk_io = flag(value)?,
+        "disk_space" => target.disk_space = flag(value)?,
+        "network" => target.network = flag(value)?,
+        _ => return Err(format!("unknown style key {key:?}")),
+    }
+    Ok(())
+}
+
+/// Sends one command to the most recently active game's control socket and
+/// returns its reply (used by the editor and by Omarchy Remote).
+pub fn send_to_running(command: &str) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for dir in rusthud_core::runtime_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("control-") && name.ends_with(".sock") {
+                if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                    found.push((modified, entry.path()));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut last_error = String::from("no control socket found");
+    for (_, path) in found {
+        let mut stream = match UnixStream::connect(&path) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last_error = error.to_string();
+                continue;
+            }
+        };
+        if stream.write_all(format!("{command}\n").as_bytes()).is_err() {
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut reply = String::new();
+        let _ = BufReader::new(&stream).read_line(&mut reply);
+        let reply = reply.trim().to_string();
+        if !reply.is_empty() {
+            return Ok(reply);
+        }
+    }
+    Err(last_error)
+}
+
 pub fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> String {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.is_empty() {
@@ -392,11 +538,76 @@ pub fn handle_control_command(control: &Arc<Mutex<Control>>, line: &str) -> Stri
             control.apply_preset(prev);
             format!("ok {}", control.status())
         }
+        ("position", Some("next")) | ("next_position", _) => {
+            let next = control.options.position.next();
+            control.options.position = next;
+            control.style.position = next;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
         ("position", Some(value)) => {
             control.options.position = rusthud_overlay::HudPosition::parse(Some(value));
             control.style.position = control.options.position;
             control.version += 1;
             format!("ok {}", control.status())
+        }
+        ("geometry", _) | ("layout", _) => format!("ok {}", geometry_line(&control)),
+        ("panel", Some("on")) => {
+            control.panel = true;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("panel", Some("off")) => {
+            control.panel = false;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("panel", Some("toggle")) => {
+            control.panel = !control.panel;
+            control.version += 1;
+            format!("ok {}", control.status())
+        }
+        ("panel", _) => format!("ok panel={}", if control.panel { 1 } else { 0 }),
+        ("set", Some(_)) if words.len() >= 3 => {
+            let key = words[1];
+            let value = words[2..].join(" ");
+            match set_style_value(&mut control, key, &value) {
+                Ok(()) => {
+                    control.version += 1;
+                    format!("ok {}", control.status())
+                }
+                Err(error) => format!("error: {error}"),
+            }
+        }
+        ("style", _) => {
+            let o = &control.options;
+            format!(
+                "ok preset={} position={} font_size={} alpha={} background_alpha={} margin={} offset_x={} offset_y={} round_corners={} corner_radius={} text_outline={} outline_thickness={} compact={} graph={} text_color={} fps_color={} frametime_color={} cpu_color={} gpu_color={} ram_color={} io_color={} background_color={} outline_color={} accent={}",
+                control.preset,
+                o.position.as_str(),
+                o.font_size,
+                o.alpha,
+                o.background_alpha,
+                o.margin,
+                o.offset_x,
+                o.offset_y,
+                if o.round_corners { 1 } else { 0 },
+                o.corner_radius,
+                if o.text_outline { 1 } else { 0 },
+                o.text_outline_thickness,
+                if o.compact { 1 } else { 0 },
+                if o.graph { 1 } else { 0 },
+                hex(o.text_color),
+                hex(o.fps_color),
+                hex(o.frametime_color),
+                hex(o.cpu_color),
+                hex(o.gpu_color),
+                hex(o.ram_color),
+                hex(o.io_color),
+                hex(o.background_color),
+                hex(o.outline_color),
+                hex(o.accent),
+            )
         }
         ("fps_limit", Some("next")) | ("limit", Some("next")) | ("next_limit", _) => {
             control.limit.cycle();
@@ -563,5 +774,46 @@ mod tests {
         let reply = handle_control_command(&control, "gl_vsync 0");
         assert!(reply.starts_with("ok "));
         assert_eq!(control.lock().unwrap().gl_swap_interval(), Some(0));
+    }
+
+    #[test]
+    fn style_commands() {
+        let control = Arc::new(Mutex::new(Control::from_options(HudOptions::default(), 2)));
+        for command in [
+            "set fps_color #ff4040",
+            "set round_corners on",
+            "set corner_radius 10",
+            "set text_outline on",
+            "set offset_x 40",
+            "set offset_y -5",
+            "set position bottom-right",
+            "set cpu_load on",
+            "set alpha 0.8",
+        ] {
+            let reply = handle_control_command(&control, command);
+            assert!(reply.starts_with("ok "), "{command} -> {reply}");
+        }
+        {
+            let state = control.lock().unwrap();
+            assert_eq!(state.options.fps_color, [255, 64, 64, 255]);
+            assert!(state.options.round_corners);
+            assert_eq!(state.options.corner_radius, 10.0);
+            assert!(state.options.text_outline);
+            assert_eq!((state.options.offset_x, state.options.offset_y), (40.0, -5.0));
+            assert_eq!(state.options.position, rusthud_overlay::HudPosition::BottomRight);
+            assert!(state.options.cpu_load);
+            assert!((state.options.alpha - 0.8).abs() < 1e-6);
+        }
+        assert!(handle_control_command(&control, "set fps_color bogus").starts_with("error:"));
+        assert!(handle_control_command(&control, "set nope 1").starts_with("error:"));
+        let style = handle_control_command(&control, "style");
+        assert!(style.contains("fps_color=#ff4040ff") && style.contains("round_corners=1"), "{style}");
+        // position next cycles through the corners
+        let reply = handle_control_command(&control, "position next");
+        assert!(reply.contains("position=BottomCenter"), "{reply}");
+        // panel toggle and geometry
+        assert!(handle_control_command(&control, "panel on").contains("panel=1"));
+        assert!(handle_control_command(&control, "geometry").contains("offset_x=40"));
+        assert!(handle_control_command(&control, "panel off").contains("panel=0"));
     }
 }

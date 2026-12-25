@@ -1,0 +1,17 @@
+[package]
+name = "rusthud-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rusthud-editor"
+path = "src/main.rs"
+
+[dependencies]
+rusthud-overlay.workspace = true
+rusthud-config.workspace = true
+rusthud-core.workspace = true
+rusthud-metrics.workspace = true
+rusthud-control.workspace = true
+eframe = { version = "0.27.2", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }

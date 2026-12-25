@@ -21,7 +21,7 @@
 use ash::vk;
 use ash::vk::Handle;
 use rusthud_core::{now_monotonic_ns, stats_from_frames, FrameStats, RingWriter};
-use rusthud_overlay::{place, HudFont, HudOptions, HudRenderer};
+use rusthud_overlay::{place_hud, HudFont, HudOptions, HudRenderer};
 use rusthud_control::{control_for_process, Control};
 use rusthud_metrics::Collector;
 use std::collections::{HashMap, VecDeque};
@@ -282,6 +282,8 @@ struct SwapchainOverlay {
     upload: Option<Atlas>,
     last_draw_ns: u64,
     last_metrics_ns: u64,
+    /// Newest system-metrics sample (also written to the CSV logger).
+    last_metrics: Option<rusthud_metrics::Metrics>,
     frames: VecDeque<u64>,
     hud: HudRenderer,
     collector: Collector,
@@ -735,6 +737,7 @@ unsafe fn build_overlay(
         upload: None,
         last_draw_ns: 0,
         last_metrics_ns: 0,
+        last_metrics: None,
         frames: VecDeque::new(),
         hud: HudRenderer::new(options, font),
         collector: Collector::new(),
@@ -938,6 +941,14 @@ unsafe fn stage_canvas(fns: &VkFns, device: vk::Device, atlas: &Atlas, pixels: &
     (fns.unmap_memory)(device, atlas.staging_memory);
 }
 
+impl SwapchainOverlay {
+    /// Sample system metrics even with the HUD hidden while a log is active,
+    /// so the CSV gets its cpu/gpu/ram columns.
+    fn collector_wanted(&self) -> bool {
+        self.control.lock().map(|c| c.logger.is_active()).unwrap_or(false)
+    }
+}
+
 /// Draws the HUD into swapchain image `image_index` on `queue`.
 unsafe fn draw_hud(
     device: vk::Device,
@@ -975,7 +986,7 @@ unsafe fn draw_hud(
             overlay.last_draw_ns = 0;
             overlay.last_metrics_ns = 0;
         }
-        control.logger.tick(frame_ts_ns, stats.as_ref());
+        control.logger.tick_with_metrics(frame_ts_ns, stats.as_ref(), overlay.last_metrics.as_ref());
         if !control.visible || !control.options.enabled {
             return false;
         }
@@ -991,10 +1002,11 @@ unsafe fn draw_hud(
         if overlay.last_metrics_ns == 0 || frame_ts_ns.saturating_sub(overlay.last_metrics_ns) >= 1_000_000_000 {
             overlay.last_metrics_ns = frame_ts_ns;
             let options = overlay.hud.options.clone();
-            if options.has_system() {
+            if options.has_system() || overlay.collector_wanted() {
                 let metrics = overlay.collector.sample(Some(std::process::id()));
                 let lines = HudRenderer::format_system_lines(&options, &metrics);
                 overlay.hud.set_system_lines(lines);
+                overlay.last_metrics = Some(metrics);
             }
         }
         let canvas = overlay.hud.draw(stats.as_ref());
@@ -1154,11 +1166,13 @@ unsafe fn draw_hud(
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: overlay.extent,
     };
-    let (px, py) = place(
+    let (px, py) = place_hud(
         overlay.hud.options.position,
         (overlay.extent.width, overlay.extent.height),
         canvas_size,
         overlay.hud.options.margin,
+        overlay.hud.options.offset_x,
+        overlay.hud.options.offset_y,
     );
     let w = overlay.extent.width as f32;
     let h = overlay.extent.height as f32;

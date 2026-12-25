@@ -4,8 +4,12 @@
 //! present) with the frame statistics the HUD already computes:
 //!
 //! ```text
-//! time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps
+//! time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps,cpu_load,cpu_temp,cpu_mhz,gpu_load,gpu_temp,gpu_power,gpu_fan,gpu_clock,gpu_mem_clock,vram_used_mb,ram_used_mb,ram_total_mb,swap_used_mb,disk_read_mib_s,disk_write_mib_s,net_rx_kib_s,net_tx_kib_s
 //! ```
+//!
+//! The system metric columns are filled from the same `Metrics` snapshot the
+//! HUD samples once a second; a field with no reading (no GPU sensor, no
+//! metrics passed in) is left empty rather than zero.
 //!
 //! With `log_versioning` the file starts with `#` comment lines naming the
 //! generator and the columns, and ends with a summary (average frame rate and
@@ -19,9 +23,56 @@
 
 use rusthud_config::Config;
 use rusthud_core::FrameStats;
+use rusthud_metrics::Metrics;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+/// Column names after the frame-statistics columns.
+pub const SYSTEM_COLUMNS: &[&str] = &[
+    "cpu_load", "cpu_temp", "cpu_mhz", "gpu_load", "gpu_temp", "gpu_power", "gpu_fan",
+    "gpu_clock", "gpu_mem_clock", "vram_used_mb", "ram_used_mb", "ram_total_mb",
+    "swap_used_mb", "disk_read_mib_s", "disk_write_mib_s", "net_rx_kib_s", "net_tx_kib_s",
+];
+
+/// The full CSV header line (without a trailing newline).
+pub fn csv_header() -> String {
+    format!("time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps,{}", SYSTEM_COLUMNS.join(","))
+}
+
+fn fmt_opt(value: Option<f32>, decimals: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
+        _ => String::new(),
+    }
+}
+
+/// Formats the system metric columns of one row from a metrics snapshot.
+pub fn system_columns(metrics: Option<&Metrics>) -> String {
+    let Some(m) = metrics else {
+        return ",".repeat(SYSTEM_COLUMNS.len());
+    };
+    let fields = [
+        fmt_opt(Some(m.cpu.percent), 1),
+        fmt_opt(m.cpu.temp, 1),
+        fmt_opt(m.cpu.freq_mhz, 0),
+        fmt_opt(m.gpu.percent, 1),
+        fmt_opt(m.gpu.temp, 1),
+        fmt_opt(m.gpu.power_w, 1),
+        fmt_opt(m.gpu.fan_percent, 0),
+        fmt_opt(m.gpu.core_clock_mhz, 0),
+        fmt_opt(m.gpu.mem_clock_mhz, 0),
+        fmt_opt(m.gpu.vram_used_mb, 0),
+        fmt_opt(Some(m.ram.used_mb), 1),
+        fmt_opt(Some(m.ram.total_mb), 1),
+        fmt_opt(Some(m.ram.swap_used_mb), 1),
+        fmt_opt(Some(m.disk.read_mib_s), 2),
+        fmt_opt(Some(m.disk.write_mib_s), 2),
+        fmt_opt(Some(m.net.rx_kib_s), 1),
+        fmt_opt(Some(m.net.tx_kib_s), 1),
+    ];
+    fields.join(",")
+}
 
 #[derive(Debug, Clone)]
 pub struct LogConfig {
@@ -220,10 +271,10 @@ impl Logger {
         let mut writer = BufWriter::new(file);
         if config.versioning {
             writeln!(writer, "# rusthud {}", env!("CARGO_PKG_VERSION"))?;
-            writeln!(writer, "# columns: time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps")?;
+            writeln!(writer, "# columns: {}", csv_header())?;
             writeln!(writer, "# output_file={}", path.display())?;
         }
-        writeln!(writer, "time_ms,fps,frametime_ms,avg_fps,low1_fps,low01_fps")?;
+        writeln!(writer, "{}", csv_header())?;
         writer.flush()?;
         self.writer = Some(writer);
         self.path = Some(path);
@@ -269,6 +320,17 @@ impl Logger {
     /// Called on every present. Handles autostart, interval, duration and the
     /// row itself. Returns true when a row was written.
     pub fn tick(&mut self, now_ns: u64, stats: Option<&FrameStats>) -> bool {
+        self.tick_with_metrics(now_ns, stats, None)
+    }
+
+    /// Like `tick`, additionally writing the system metric columns from
+    /// `metrics` (the sample the HUD last took; None leaves them empty).
+    pub fn tick_with_metrics(
+        &mut self,
+        now_ns: u64,
+        stats: Option<&FrameStats>,
+        metrics: Option<&Metrics>,
+    ) -> bool {
         if self.config.is_none() {
             return false;
         }
@@ -328,13 +390,14 @@ impl Logger {
             }
         };
         let line = format!(
-            "{:.3},{:.2},{:.3},{:.2},{:.2},{:.2}\n",
+            "{:.3},{:.2},{:.3},{:.2},{:.2},{:.2},{}\n",
             elapsed as f64 / 1e6,
             fps,
             frametime,
             avg,
             low1,
-            low01
+            low01,
+            system_columns(metrics)
         );
         if writer.write_all(line.as_bytes()).is_err() {
             return false;
@@ -444,6 +507,17 @@ pub fn parse_csv(text: &str) -> (Vec<(f64, f64)>, Option<Summary>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn logger_path_for_test(dir: &Path) -> PathBuf {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|e| e == "csv").unwrap_or(false))
+            .collect();
+        files.sort();
+        files.pop().expect("a csv log")
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -585,6 +659,60 @@ mod tests {
         assert!(s.avg_fps > 40.0 && s.avg_fps < 60.0, "{}", s.avg_fps);
         assert!(s.low1_fps < 25.0, "1% low should see the spike: {}", s.low1_fps);
         assert!(summarize(&[]).frames == 0);
+    }
+
+    #[test]
+    fn system_columns_are_written() {
+        use rusthud_metrics::*;
+        let dir = temp_dir("syscols");
+        let config = Config::parse(&format!(
+            "output_folder={}\nlog_interval=0\n",
+            dir.display()
+        ))
+        .unwrap();
+        let mut logger = Logger::from_config(&config);
+        let now = 1_000_000_000u64;
+        logger.start(now).unwrap();
+        let metrics = Metrics {
+            cpu: CpuMetrics { percent: 25.5, per_core: vec![], temp: Some(61.2), freq_mhz: Some(4200.0), load: [0.5, 0.4, 0.3] },
+            gpu: GpuMetrics { name: "Test".into(), percent: Some(40.0), temp: Some(33.5),
+                vram_used_mb: Some(1024.0), vram_total_mb: Some(8192.0), power_w: Some(55.5),
+                power_limit_w: Some(220.0), fan_percent: Some(30.0), core_clock_mhz: Some(1800.0),
+                mem_clock_mhz: Some(7000.0) },
+            ram: MemoryMetrics { total_mb: 16384.0, used_mb: 4096.0, percent: 25.0, swap_total_mb: 0.0, swap_used_mb: 0.0, swap_percent: 0.0 },
+            disk: DiskMetrics { percent: 50.0, used_gb: 100.0, total_gb: 200.0, temp: None, read_mib_s: 1.25, write_mib_s: 0.5 },
+            net: NetMetrics { rx_kib_s: 100.0, tx_kib_s: 5.5 },
+            process: None,
+            fps: None,
+        };
+        assert!(logger.tick_with_metrics(now + 16_666_667, Some(&stats(60.0, 16.67)), Some(&metrics)));
+        logger.stop();
+        let text = fs::read_to_string(logger_path_for_test(&dir)).unwrap();
+        let header = text.lines().find(|l| l.starts_with("time_ms,")).unwrap();
+        assert!(header.contains("cpu_load") && header.contains("gpu_temp") && header.ends_with("net_tx_kib_s"));
+        let row = text.lines().find(|l| l.starts_with("16.667,")).unwrap();
+        let cols: Vec<&str> = row.split(',').collect();
+        assert_eq!(cols.len(), 6 + SYSTEM_COLUMNS.len(), "{row}");
+        assert_eq!(cols[6], "25.5");
+        assert_eq!(cols[7], "61.2");
+        assert_eq!(cols[8], "4200");
+        assert_eq!(cols[9], "40.0");
+        assert_eq!(cols[10], "33.5");
+        assert_eq!(cols[11], "55.5");
+        assert_eq!(cols[21], "100.0");
+        // Without metrics the columns are empty, not zeros.
+        let _ = fs::remove_file(logger_path_for_test(&dir));
+        let mut logger = Logger::from_config(&config);
+        logger.start(now + 1000).unwrap();
+        logger.tick(now + 2000, Some(&stats(60.0, 16.67)));
+        logger.stop();
+        let text = fs::read_to_string(logger_path_for_test(&dir)).unwrap();
+        let row = text.lines().find(|l| l.contains(",60.00,")).unwrap();
+        assert!(row.ends_with(&",".repeat(SYSTEM_COLUMNS.len())), "{row}");
+        // parse_csv still finds frametime points in the new layout.
+        let (points, _) = parse_csv(&text);
+        assert!(!points.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

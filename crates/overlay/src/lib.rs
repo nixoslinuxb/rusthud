@@ -88,6 +88,48 @@ impl Canvas {
         }
     }
 
+    /// Fills a rounded rectangle with straight-alpha colour; corner radius is
+    /// clamped to half the shorter side and edges are anti-aliased.
+    pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [u8; 4]) {
+        if w <= 0.0 || h <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+        if r <= 0.5 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let coverage_color = color[3] as f32 / 255.0;
+        let x0 = x.round() as i32;
+        let y0 = y.round() as i32;
+        let x1 = (x + w).round() as i32;
+        let y1 = (y + h).round() as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if px < 0 || py < 0 || px >= self.width as i32 || py >= self.height as i32 {
+                    continue;
+                }
+                // Distance from the pixel centre to the rounded rectangle.
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let dx = (x + r - fx).max(0.0).max(fx - (x + w - r));
+                let dy = (y + r - fy).max(0.0).max(fy - (y + h - r));
+                let distance = (dx * dx + dy * dy).sqrt() - r;
+                let cov = (0.5 - distance).clamp(0.0, 1.0) * coverage_color;
+                if cov <= 0.0 {
+                    continue;
+                }
+                let index = ((py as u32 * self.width + px as u32) * 4) as usize;
+                let dst = &mut self.pixels[index..index + 4];
+                let src = [color[0] as f32 * cov, color[1] as f32 * cov, color[2] as f32 * cov, 255.0 * cov];
+                let inv = 1.0 - cov;
+                for channel in 0..4 {
+                    dst[channel] = (src[channel] + dst[channel] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
     /// 1-pixel-wide line (Bresenham with alpha blending), for graphs/outlines.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 4]) {
         let (mut x0, mut y0, x1, y1) = (
@@ -180,6 +222,35 @@ impl HudFont {
         scaled.ascent() - scaled.descent() + scaled.line_gap()
     }
 
+    /// Draws `text` with a dark outline (`thickness` pixels) underneath, the
+    /// way overlay text stays readable on bright scenes.
+    pub fn draw_text_outlined(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        size_px: f32,
+        color: [u8; 4],
+        outline: [u8; 4],
+        thickness: u32,
+    ) -> f32 {
+        let t = thickness.max(1) as i32;
+        for dy in -t..=t {
+            for dx in -t..=t {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                // Round ring only (not the full square corners).
+                if t > 1 && dx * dx + dy * dy > t * t {
+                    continue;
+                }
+                self.draw_text(canvas, text, x + dx as f32, baseline_y + dy as f32, size_px, outline);
+            }
+        }
+        self.draw_text(canvas, text, x, baseline_y, size_px, color)
+    }
+
     /// Draws `text` with its baseline at `(x, baseline_y)`. The canvas is
     /// premultiplied, so coverage is folded into the colour before blending.
     pub fn draw_text(
@@ -225,6 +296,33 @@ pub enum HudPosition {
 }
 
 impl HudPosition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::MiddleLeft => "middle-left",
+            Self::MiddleRight => "middle-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+            Self::TopCenter => "top-center",
+            Self::BottomCenter => "bottom-center",
+        }
+    }
+
+    /// The next corner/centre, clockwise around the screen edges.
+    pub fn next(&self) -> Self {
+        match self {
+            Self::TopLeft => Self::TopCenter,
+            Self::TopCenter => Self::TopRight,
+            Self::TopRight => Self::MiddleRight,
+            Self::MiddleRight => Self::BottomRight,
+            Self::BottomRight => Self::BottomCenter,
+            Self::BottomCenter => Self::BottomLeft,
+            Self::BottomLeft => Self::MiddleLeft,
+            Self::MiddleLeft => Self::TopLeft,
+        }
+    }
+
     pub fn parse(value: Option<&str>) -> Self {
         match value.unwrap_or("top-left").trim().to_ascii_lowercase().as_str() {
             "top-right" => Self::TopRight,
@@ -236,6 +334,45 @@ impl HudPosition {
             "bottom-center" => Self::BottomCenter,
             _ => Self::TopLeft,
         }
+    }
+}
+
+/// Parses a colour value: `#RRGGBB`, `#RRGGBBAA`, `RRGGBB`, `RRGGBBAA` or
+/// `0xRRGGBB`. Returns None for anything else (the default is kept).
+pub fn parse_color(value: &str) -> Option<[u8; 4]> {
+    let text = value.trim().trim_start_matches('#');
+    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    let hex: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(&hex);
+    let digit = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let byte = |pair: &str| -> Option<u8> {
+        let bytes = pair.as_bytes();
+        if bytes.len() != 2 {
+            return None;
+        }
+        Some(digit(bytes[0])? * 16 + digit(bytes[1])?)
+    };
+    match hex.len() {
+        6 => Some([
+            byte(&hex[0..2])?,
+            byte(&hex[2..4])?,
+            byte(&hex[4..6])?,
+            255,
+        ]),
+        8 => Some([
+            byte(&hex[0..2])?,
+            byte(&hex[2..4])?,
+            byte(&hex[4..6])?,
+            byte(&hex[6..8])?,
+        ]),
+        _ => None,
     }
 }
 
@@ -251,7 +388,25 @@ pub struct HudOptions {
     pub background_alpha: f32,
     pub text_color: [u8; 4],
     pub accent: [u8; 4],
+    /// Colour of the FPS line (defaults to `text_color` when unset).
+    pub fps_color: [u8; 4],
+    /// Colour of the frame-time line.
+    pub frametime_color: [u8; 4],
+    pub cpu_color: [u8; 4],
+    pub gpu_color: [u8; 4],
+    pub ram_color: [u8; 4],
+    pub io_color: [u8; 4],
+    pub background_color: [u8; 4],
+    pub outline_color: [u8; 4],
     pub margin: f32,
+    /// Extra pixel offset applied on top of the corner/centre position.
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub round_corners: bool,
+    /// 0 = automatic (one sixth of the HUD height).
+    pub corner_radius: f32,
+    pub text_outline: bool,
+    pub text_outline_thickness: u32,
     pub graph: bool,
     pub compact: bool,
     // System metrics (phase 3)
@@ -281,7 +436,21 @@ impl Default for HudOptions {
             background_alpha: 0.55,
             text_color: [245, 245, 245, 255],
             accent: [170, 215, 130, 255],
+            fps_color: [245, 245, 245, 255],
+            frametime_color: [210, 210, 210, 255],
+            cpu_color: [130, 190, 240, 255],
+            gpu_color: [150, 220, 140, 255],
+            ram_color: [230, 190, 110, 255],
+            io_color: [190, 160, 230, 255],
+            background_color: [12, 14, 16, 255],
+            outline_color: [0, 0, 0, 255],
             margin: 8.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            round_corners: false,
+            corner_radius: 0.0,
+            text_outline: false,
+            text_outline_thickness: 1,
             graph: true,
             compact: false,
             cpu_load: false,
@@ -390,6 +559,64 @@ impl HudOptions {
         if config.flag("hud_compact") {
             options.compact = true;
         }
+        // Layout: offsets, margins, rounded corners, outline.
+        if let Some(v) = config.number("offset_x") {
+            options.offset_x = v.clamp(-10000.0, 10000.0) as f32;
+        }
+        if let Some(v) = config.number("offset_y") {
+            options.offset_y = v.clamp(-10000.0, 10000.0) as f32;
+        }
+        if config.flag("hud_no_margin") {
+            options.margin = 0.0;
+        }
+        if config.flag("round_corners") {
+            options.round_corners = true;
+        }
+        if let Some(v) = config.number("corner_radius") {
+            options.corner_radius = v.clamp(0.0, 500.0) as f32;
+        }
+        if config.flag("text_outline") {
+            options.text_outline = true;
+        }
+        if let Some(v) = config.integer("text_outline_thickness") {
+            options.text_outline_thickness = v.clamp(1, 6) as u32;
+        }
+        // Colours (`#RRGGBB` / `#RRGGBBAA`); unknown values keep the default.
+        let color = |key: &str, field: &mut [u8; 4]| {
+            if let Some(value) = config.get(key) {
+                if let Some(parsed) = parse_color(value) {
+                    *field = parsed;
+                }
+            }
+        };
+        color("text_color", &mut options.text_color);
+        color("fps_color", &mut options.fps_color);
+        color("frametime_color", &mut options.frametime_color);
+        color("cpu_color", &mut options.cpu_color);
+        color("gpu_color", &mut options.gpu_color);
+        color("ram_color", &mut options.ram_color);
+        color("io_color", &mut options.io_color);
+        color("background_color", &mut options.background_color);
+        color("outline_color", &mut options.outline_color);
+        let mut graph_color: Option<[u8; 4]> = None;
+        for key in ["graph_color", "engine_color", "accent_color"] {
+            if let Some(value) = config.get(key) {
+                if let Some(parsed) = parse_color(value) {
+                    graph_color = Some(parsed);
+                }
+            }
+        }
+        if let Some(parsed) = graph_color {
+            options.accent = parsed;
+        }
+        // A `fps_color` that was not set follows `text_color` so an existing
+        // config that only changes `text_color` keeps its look.
+        if config.get("fps_color").is_none() {
+            options.fps_color = options.text_color;
+        }
+        if config.get("frametime_color").is_none() {
+            options.frametime_color = options.text_color;
+        }
         // Explicit metric keys override what the preset chose; a key with a
         // falsy value turns that metric off.
         let toggle = |key: &str, field: &mut bool| {
@@ -435,6 +662,69 @@ impl HudOptions {
             options.ram = true;
         }
         options
+    }
+
+    /// Serialises the current style/settings as a `rusthud.conf` file body
+    /// (used by the editor; logging/limiter keys are kept by the caller).
+    pub fn to_config_text(&self, preset: i64) -> String {
+        let hex = |c: [u8; 4]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+        let mut out = String::new();
+        out.push_str("# Written by rusthud editor\n");
+        out.push_str(&format!("preset={}\n", preset.clamp(0, 4)));
+        out.push_str(&format!("position={}\n", self.position.as_str()));
+        out.push_str(&format!("font_size={:.1}\n", self.font_size));
+        out.push_str(&format!("alpha={:.2}\n", self.alpha));
+        out.push_str(&format!("background_alpha={:.2}\n", self.background_alpha));
+        out.push_str(&format!("margin={:.1}\n", self.margin));
+        out.push_str(&format!("offset_x={:.0}\n", self.offset_x));
+        out.push_str(&format!("offset_y={:.0}\n", self.offset_y));
+        if self.round_corners {
+            out.push_str("round_corners\n");
+            if self.corner_radius > 0.0 {
+                out.push_str(&format!("corner_radius={:.0}\n", self.corner_radius));
+            }
+        }
+        if self.text_outline {
+            out.push_str("text_outline\n");
+            out.push_str(&format!("text_outline_thickness={}\n", self.text_outline_thickness));
+        }
+        if self.compact {
+            out.push_str("hud_compact\n");
+        }
+        if !self.graph {
+            out.push_str("frametime=0\n");
+        }
+        out.push_str(&format!("text_color={}\n", hex(self.text_color)));
+        out.push_str(&format!("fps_color={}\n", hex(self.fps_color)));
+        out.push_str(&format!("frametime_color={}\n", hex(self.frametime_color)));
+        out.push_str(&format!("cpu_color={}\n", hex(self.cpu_color)));
+        out.push_str(&format!("gpu_color={}\n", hex(self.gpu_color)));
+        out.push_str(&format!("ram_color={}\n", hex(self.ram_color)));
+        out.push_str(&format!("io_color={}\n", hex(self.io_color)));
+        out.push_str(&format!("background_color={}\n", hex(self.background_color)));
+        out.push_str(&format!("outline_color={}\n", hex(self.outline_color)));
+        out.push_str(&format!("graph_color={}\n", hex(self.accent)));
+        let metrics: [(&str, bool); 15] = [
+            ("cpu_load", self.cpu_load),
+            ("cpu_temp", self.cpu_temp),
+            ("cpu_mhz", self.cpu_mhz),
+            ("gpu_load", self.gpu_load),
+            ("gpu_temp", self.gpu_temp),
+            ("gpu_power", self.gpu_power),
+            ("gpu_fan", self.gpu_fan),
+            ("gpu_clock", self.gpu_clock),
+            ("gpu_name", self.gpu_name),
+            ("ram", self.ram),
+            ("swap", self.swap),
+            ("io_read", self.disk_io),
+            ("io_write", self.disk_io),
+            ("disk", self.disk_space),
+            ("network", self.network),
+        ];
+        for (key, on) in metrics {
+            out.push_str(&format!("{key}={}\n", if on { 1 } else { 0 }));
+        }
+        out
     }
 
     /// True when any system metric line should be drawn.
@@ -675,17 +965,35 @@ impl HudRenderer {
         }
         let canvas = self.canvas.as_mut().expect("canvas exists");
         let alpha = self.options.alpha;
-        let bg_alpha = (self.options.background_alpha * alpha * 255.0).round() as u8;
-        let text = self.options.text_color;
-        let accent = self.options.accent;
-        let text_alpha = (text[3] as f32 * alpha).round() as u8;
-        let accent_alpha = (accent[3] as f32 * alpha).round() as u8;
-        let text_color = [text[0], text[1], text[2], text_alpha];
-        let accent_color = [accent[0], accent[1], accent[2], accent_alpha];
+        let scaled = |color: [u8; 4]| -> [u8; 4] {
+            [color[0], color[1], color[2], (color[3] as f32 * alpha).round() as u8]
+        };
+        let bg_alpha = self.options.background_alpha;
+        let bg = self.options.background_color;
+        let text_color = scaled(self.options.text_color);
+        let fps_color = scaled(self.options.fps_color);
+        let frametime_color = scaled(self.options.frametime_color);
+        let cpu_color = scaled(self.options.cpu_color);
+        let gpu_color = scaled(self.options.gpu_color);
+        let ram_color = scaled(self.options.ram_color);
+        let io_color = scaled(self.options.io_color);
+        let accent_color = scaled(self.options.accent);
+        let outline_color = scaled(self.options.outline_color);
+        let outline = if self.options.text_outline { Some((outline_color, self.options.text_outline_thickness)) } else { None };
 
         canvas.clear(0, 0, 0, 0);
-        if bg_alpha > 0 {
-            canvas.fill_rect(0.0, 0.0, width as f32, height as f32, [12, 14, 16, bg_alpha]);
+        if bg_alpha > 0.0 && alpha > 0.0 {
+            let bg = [bg[0], bg[1], bg[2], (bg_alpha * alpha * 255.0).round() as u8];
+            if self.options.round_corners {
+                let radius = if self.options.corner_radius > 0.0 {
+                    self.options.corner_radius
+                } else {
+                    (width.min(height) as f32) / 6.0
+                };
+                canvas.fill_round_rect(0.0, 0.0, width as f32, height as f32, radius, bg);
+            } else {
+                canvas.fill_rect(0.0, 0.0, width as f32, height as f32, bg);
+            }
         }
 
         let (fps, avg, low1, frame_ms): (f32, f32, f32, f32) = match stats {
@@ -700,10 +1008,20 @@ impl HudRenderer {
         let line2 = format!("frame {:.2} ms  0.1% {:.1}", frame_ms, stats.map(|s| s.low01_fps as f32).unwrap_or(0.0));
 
         let baseline1 = pad + line_height * 0.78;
+        let draw_line = |canvas: &mut Canvas, font: &HudFont, line: &str, x: f32, baseline: f32, size: f32, color: [u8; 4]| {
+            match outline {
+                Some((outline_color, thickness)) => {
+                    font.draw_text_outlined(canvas, line, x, baseline, size, color, outline_color, thickness);
+                }
+                None => {
+                    font.draw_text(canvas, line, x, baseline, size, color);
+                }
+            }
+        };
         if let Some(font) = &self.font {
-            font.draw_text(canvas, &line1, pad, baseline1, size, text_color);
+            draw_line(canvas, font, &line1, pad, baseline1, size, fps_color);
             if !self.options.compact {
-                font.draw_text(canvas, &line2, pad, baseline1 + line_height, size * 0.85, text_color);
+                draw_line(canvas, font, &line2, pad, baseline1 + line_height, size * 0.85, frametime_color);
             }
         } else {
             // No font: draw the frame as a small bar so the HUD still shows life.
@@ -715,7 +1033,19 @@ impl HudRenderer {
         if let Some(font) = &self.font {
             let mut baseline = baseline1 + if self.options.compact { line_height } else { line_height * 2.0 };
             for line in &system_lines {
-                font.draw_text(canvas, line, pad, baseline, size * 0.85, text_color);
+                // Line colour follows the metric group (CPU/GPU/RAM/IO).
+                let color = if line.starts_with("CPU") {
+                    cpu_color
+                } else if line.starts_with("GPU") {
+                    gpu_color
+                } else if line.starts_with("RAM") {
+                    ram_color
+                } else if line.starts_with("IO") || line.starts_with("NET") {
+                    io_color
+                } else {
+                    text_color
+                };
+                draw_line(canvas, font, line, pad, baseline, size * 0.85, color);
                 baseline += line_height;
             }
         }
@@ -787,6 +1117,19 @@ pub fn place(
     (x.round() as i32, y.round() as i32)
 }
 
+/// `place` plus the configured `offset_x` / `offset_y` nudge.
+pub fn place_hud(
+    position: HudPosition,
+    extent: (u32, u32),
+    canvas: (u32, u32),
+    margin: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (i32, i32) {
+    let (x, y) = place(position, extent, canvas, margin);
+    (x + offset_x.round() as i32, y + offset_y.round() as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,6 +1175,69 @@ mod tests {
         assert!(width > 10.0);
         let lit = canvas.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(lit > 50, "expected glyph pixels, got {lit}");
+    }
+
+    #[test]
+    fn colour_parsing_and_options() {
+        assert_eq!(parse_color("#ff8000"), Some([255, 128, 0, 255]));
+        assert_eq!(parse_color("0x00ff00"), Some([0, 255, 0, 255]));
+        assert_eq!(parse_color("#11223344"), Some([0x11, 0x22, 0x33, 0x44]));
+        assert_eq!(parse_color("nope"), None);
+        let config = Config::parse(
+            "fps_color=#ff0000\ncpu_color=#00ff00\nbackground_color=#101010\ntext_color=#abcdef\nround_corners\ncorner_radius=12\ntext_outline\ntext_outline_thickness=2\noffset_x=30\noffset_y=-10\nhud_no_margin\ngraph_color=#336699\n",
+        )
+        .unwrap();
+        let o = HudOptions::from_config(&config);
+        assert_eq!(o.fps_color, [255, 0, 0, 255]);
+        assert_eq!(o.cpu_color, [0, 255, 0, 255]);
+        assert_eq!(o.background_color, [16, 16, 16, 255]);
+        assert_eq!(o.text_color, [0xab, 0xcd, 0xef, 255]);
+        // frametime follows text when unset
+        assert_eq!(o.frametime_color, o.text_color);
+        assert!(o.round_corners && o.corner_radius == 12.0);
+        assert!(o.text_outline && o.text_outline_thickness == 2);
+        assert_eq!((o.offset_x, o.offset_y), (30.0, -10.0));
+        assert_eq!(o.margin, 0.0);
+        assert_eq!(o.accent, [0x33, 0x66, 0x99, 255]);
+        // defaults keep sane values for a file without those keys
+        let d = HudOptions::from_config(&Config::parse("preset=2\n").unwrap());
+        assert!(!d.round_corners && !d.text_outline);
+        assert_eq!((d.offset_x, d.offset_y), (0.0, 0.0));
+        // placement nudge
+        assert_eq!(place_hud(HudPosition::TopLeft, (1920, 1080), (200, 100), 8.0, 30.0, -10.0), (38, -2));
+    }
+
+    #[test]
+    fn round_rect_leaves_corners_clear() {
+        let mut canvas = Canvas::new(20, 20);
+        canvas.clear(0, 0, 0, 0);
+        canvas.fill_round_rect(0.0, 0.0, 20.0, 20.0, 8.0, [255, 255, 255, 255]);
+        let alpha = |x: u32, y: u32| canvas.pixels[((y * 20 + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 10), 255);
+        assert_eq!(alpha(0, 0), 0, "corner outside the radius must stay transparent");
+        assert_eq!(alpha(10, 0), 255);
+        // A square fill still covers the corner.
+        let mut square = Canvas::new(20, 20);
+        square.clear(0, 0, 0, 0);
+        square.fill_rect(0.0, 0.0, 20.0, 20.0, [255, 255, 255, 255]);
+        assert_eq!(square.pixels[3], 255);
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let mut options = HudOptions::default();
+        options.round_corners = true;
+        options.text_outline = true;
+        options.fps_color = [255, 0, 0, 255];
+        options.offset_x = 25.0;
+        options.cpu_load = true;
+        let text = options.to_config_text(3);
+        let config = Config::parse(&text).unwrap();
+        let back = HudOptions::from_config(&config);
+        assert_eq!(back.fps_color, [255, 0, 0, 255]);
+        assert_eq!(back.offset_x, 25.0);
+        assert!(back.round_corners && back.text_outline && back.cpu_load);
+        assert_eq!(config.integer("preset"), Some(3));
     }
 
     #[test]

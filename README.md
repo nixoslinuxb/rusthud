@@ -6,7 +6,24 @@ frames from inside its own process, an overlay renderer, system metrics, FPS
 limiting, vsync control, logging and a control socket — all in Rust, no C/C++
 dependencies.
 
-**Status: phases 0-7 and 32-bit work; packaging is prepared.** Both the Vulkan
+**Status: phases 0-8; packaging is prepared.** Phase 8 adds the remaining
+player-facing options: **colours and layout** (`text_color`, `fps_color`,
+`frametime_color`, `cpu_color`, `gpu_color`, `ram_color`, `io_color`,
+`graph_color`, `background_color`, `outline_color` as `#RRGGBB`/`#RRGGBBAA`;
+`offset_x`, `offset_y`, `hud_no_margin`, `round_corners`, `corner_radius`,
+`text_outline`, `text_outline_thickness`), **keyboard shortcuts** (global,
+read from `/dev/input/event*`: `toggle_hud=F12`, `toggle_preset=F11`,
+`toggle_fps_limit=F10`, `toggle_logging=F9`, `toggle_hud_position=...`,
+`reload_cfg=Shift+F5`; `RUSTHUD_NO_KEYBINDS=1` disables the reader; needs the
+`input` group or a compositor keybinding running `rusthud ctl`), **system
+metric columns in the CSV log** (`cpu_load,cpu_temp,...,net_tx_kib_s`, filled
+from the HUD's once-a-second sample; empty when there is no reading) and a
+**settings editor** (`rusthud editor` / `rusthud-editor`, an egui window with a
+live preview rendered by the same `rusthud-overlay` code, Save writes
+`~/.config/rusthud/rusthud.conf`, Save + apply reloads the running game; the
+role Goverlay plays for the config-file overlays). `rusthud ctl` gained
+`set <key> <value>` for every style/metric option, `style`, `geometry`,
+`position next` and `panel on|off|toggle`. Both the Vulkan
 layer and the OpenGL shim are also built for i686 (`lib32/`), so 32-bit games
 (Wine/Steam titles) get the same counter, HUD, limiter and logger. `rusthud
 run` picks the shim matching the game's ELF class. Linux builds only.
@@ -65,7 +82,8 @@ override the preset, `key=0` turns a metric off. System metrics are sampled
 once a second. Frame pacing: `fps_limit=60,30,0`, `fps_limit_method=late|early`,
 `vsync=0..3`, `vulkan_present_mode=...`, `gl_vsync=-1..n`; logging:
 `output_folder=DIR`, `output_file=name.csv`, `log_interval=ms`,
-`log_duration=seconds`, `autostart_log=seconds`, `log_versioning`. (Inside
+`log_duration=seconds`, `autostart_log=seconds`, `log_versioning`; colours
+and layout keys above; keybind options above. (Inside
 `RUSTHUD_CONFIG`, which separates options with commas, use `+` inside lists:
 `RUSTHUD_CONFIG="fps_limit=30+60+0"`; in a config file commas are fine.)
 
@@ -79,8 +97,12 @@ While a game runs, `rusthud ctl` talks to its control socket
 (`$XDG_RUNTIME_DIR/rusthud/control-<pid>.sock`, last-used process when `--pid` is
 omitted): `rusthud ctl status`, `hud on|off|toggle`, `preset 0-4`, `next`,
 `prev`, `position bottom-right`, `reload`, `fps_limit 45|off|next`,
-`vsync off|on|mailbox|adaptive`, `gl_vsync 0`, `log on|off|toggle`. Preset
-changes keep the configured position/size/style.
+`vsync off|on|mailbox|adaptive`, `gl_vsync 0`, `log on|off|toggle`,
+`position next`, `panel on|off|toggle`, `set <key> <value>` (any colour,
+layout or metric option, e.g. `rusthud ctl set fps_color #ff5555`),
+`style` (full style dump) and `geometry`. Preset changes keep the configured
+position/size/style. `rusthud editor [--config FILE]` opens the settings
+window.
 
 ## Build and install (per user, no root)
 
@@ -137,6 +159,7 @@ share `/run/user`). Files are `0600`, directories `0700`.
 | `crates/control` | HUD control state, layered config loader and the per-process control socket (`rusthud ctl`) |
 | `crates/log` | CSV frame logger (interval/duration/autostart/versioning) and CSV parser |
 | `crates/plot` | SVG frametime charts from one or more logs (`rusthud plot`) |
+| `crates/editor` | `rusthud-editor` settings window (egui): live HUD preview, colours, layout, metrics, Save / Save + apply |
 | `crates/vk-layer` | `libvulkan_rusthud.so`: Vulkan implicit layer — present counter + HUD quad into the swapchain |
 | `crates/gl-shim` | `librusthud_gl.so`: `LD_PRELOAD` shim for OpenGL/EGL/GLX — frame counter + HUD quad |
 | `crates/cli` | `rusthud` binary: `stats`, `watch`, `run`, `config`, `version` |

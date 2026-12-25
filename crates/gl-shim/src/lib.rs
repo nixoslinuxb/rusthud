@@ -19,7 +19,7 @@
 use rusthud_control::control_for_process;
 use rusthud_core::{now_monotonic_ns, stats_from_frames, FrameStats, RingWriter};
 use rusthud_metrics::Collector;
-use rusthud_overlay::{place, HudRenderer};
+use rusthud_overlay::{place_hud, HudRenderer};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -253,6 +253,8 @@ struct GlHud {
     texture_h: u32,
     last_draw_ns: u64,
     last_metrics_ns: u64,
+    /// Newest system-metrics sample (also written to the CSV logger).
+    last_metrics: Option<rusthud_metrics::Metrics>,
     frames: std::collections::VecDeque<u64>,
     renderer: HudRenderer,
     collector: Collector,
@@ -345,6 +347,7 @@ impl GlHud {
             texture_h: 0,
             last_draw_ns: 0,
             last_metrics_ns: 0,
+            last_metrics: None,
             frames: std::collections::VecDeque::new(),
             renderer: {
                 let mut renderer = HudRenderer::new(options, font);
@@ -378,7 +381,7 @@ impl GlHud {
                 self.last_draw_ns = 0;
                 self.last_metrics_ns = 0;
             }
-            control.logger.tick(ts_ns, stats.as_ref());
+            control.logger.tick_with_metrics(ts_ns, stats.as_ref(), self.last_metrics.as_ref());
             if !control.visible || !control.options.enabled {
                 return false;
             }
@@ -393,10 +396,12 @@ impl GlHud {
             if self.last_metrics_ns == 0 || ts_ns.saturating_sub(self.last_metrics_ns) >= 1_000_000_000 {
                 self.last_metrics_ns = ts_ns;
                 let options = self.renderer.options.clone();
-                if options.has_system() {
+                let log_active = self.control.lock().map(|c| c.logger.is_active()).unwrap_or(false);
+                if options.has_system() || log_active {
                     let metrics = self.collector.sample(Some(std::process::id()));
                     let lines = HudRenderer::format_system_lines(&options, &metrics);
                     self.renderer.set_system_lines(lines);
+                    self.last_metrics = Some(metrics);
                 }
             }
             let canvas = self.renderer.draw(stats.as_ref());
@@ -497,11 +502,13 @@ impl GlHud {
         }
 
         // Draw the quad over the frame, in the framebuffer's pixel space.
-        let (px, py) = place(
+        let (px, py) = place_hud(
             self.renderer.options.position,
             (width as u32, height as u32),
             (cw, ch),
             self.renderer.options.margin,
+            self.renderer.options.offset_x,
+            self.renderer.options.offset_y,
         );
         let w = width as f32;
         let h = height as f32;
