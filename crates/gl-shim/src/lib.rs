@@ -107,6 +107,9 @@ struct GlFns {
     delete_shader: unsafe extern "C" fn(GlUint),
     delete_program: unsafe extern "C" fn(GlUint),
     bind_framebuffer: unsafe extern "C" fn(GlEnum, GlUint),
+    color_mask: unsafe extern "C" fn(GlBoolean, GlBoolean, GlBoolean, GlBoolean),
+    get_booleanv: unsafe extern "C" fn(GlEnum, *mut GlBoolean),
+    bind_buffer: unsafe extern "C" fn(GlEnum, GlUint),
 }
 
 impl GlFns {
@@ -214,6 +217,9 @@ impl GlFns {
             delete_shader: f!("glDeleteShader", unsafe extern "C" fn(GlUint)),
             delete_program: f!("glDeleteProgram", unsafe extern "C" fn(GlUint)),
             bind_framebuffer: f!("glBindFramebuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            color_mask: f!("glColorMask", unsafe extern "C" fn(GlBoolean, GlBoolean, GlBoolean, GlBoolean)),
+            get_booleanv: f!("glGetBooleanv", unsafe extern "C" fn(GlEnum, *mut GlBoolean)),
+            bind_buffer: f!("glBindBuffer", unsafe extern "C" fn(GlEnum, GlUint)),
         })
     }
 }
@@ -299,6 +305,8 @@ impl GlHud {
                 None => String::new(),
             }
         }
+        log(&format!("GL_VERSION={:?} GL_RENDERER={:?} GLSL={:?}",
+            gl_string(&fns, 0x1F02), gl_string(&fns, 0x1F01), gl_string(&fns, 0x8B8C)));
         let vert = match compile_shader(&fns, GL_VERTEX_SHADER, HUD_VERT_GLSL) {
             Some(s) => s,
             None => {
@@ -361,6 +369,23 @@ impl GlHud {
     }
 
     unsafe fn draw(&mut self, ts_ns: u64, width: i32, height: i32) -> bool {
+        {
+            // A GL call with no context current on this thread is a silent
+            // no-op: the swap may come from another thread (Wine does this).
+            let no_context = match self.fns.get_string {
+                Some(get) => get(0x1F02).is_null(), // GL_VERSION
+                None => false,
+            };
+            if no_context {
+                static LOGGED: OnceLock<()> = OnceLock::new();
+                if LOGGED.set(()).is_ok() {
+                    log("eglSwapBuffers called with no current GL context; HUD skipped");
+                }
+                self.frames.pop_back();
+                self.renderer.history_pop();
+                return false;
+            }
+        }
         self.frames.push_back(ts_ns);
         while self.frames.len() > 240 {
             self.frames.pop_front();
@@ -444,6 +469,8 @@ impl GlHud {
         let mut prev_row_len: GlInt = 0;
         let mut prev_skip_px: GlInt = 0;
         let mut prev_skip_rows: GlInt = 0;
+        let mut prev_unpack_buffer: GlInt = 0;
+        let mut prev_pack_buffer: GlInt = 0;
         (fns.get_integerv)(GL_CURRENT_PROGRAM, &mut prev_program);
         (fns.get_integerv)(GL_VERTEX_ARRAY_BINDING, &mut prev_vao);
         (fns.get_integerv)(GL_ACTIVE_TEXTURE, &mut prev_active);
@@ -454,11 +481,17 @@ impl GlHud {
         (fns.get_integerv)(GL_UNPACK_ROW_LENGTH, &mut prev_row_len);
         (fns.get_integerv)(GL_UNPACK_SKIP_PIXELS, &mut prev_skip_px);
         (fns.get_integerv)(GL_UNPACK_SKIP_ROWS, &mut prev_skip_rows);
+        (fns.get_integerv)(0x88EF, &mut prev_unpack_buffer); // GL_PIXEL_UNPACK_BUFFER_BINDING
+        (fns.get_integerv)(0x88E1, &mut prev_pack_buffer); // GL_PIXEL_PACK_BUFFER_BINDING
         let blend_on = (fns.is_enabled)(GL_BLEND) != GL_FALSE;
         let depth_on = (fns.is_enabled)(GL_DEPTH_TEST) != GL_FALSE;
         let cull_on = (fns.is_enabled)(GL_CULL_FACE) != GL_FALSE;
         let scissor_on = (fns.is_enabled)(GL_SCISSOR_TEST) != GL_FALSE;
         let srgb_on = (fns.is_enabled)(GL_FRAMEBUFFER_SRGB) != GL_FALSE;
+        let stencil_on = (fns.is_enabled)(0x0B90) != GL_FALSE; // GL_STENCIL_TEST
+        let raster_discard_on = (fns.is_enabled)(0x8C89) != GL_FALSE; // GL_RASTERIZER_DISCARD
+        let mut prev_color_mask = [1u8; 4];
+        (fns.get_booleanv)(0x0C23, prev_color_mask.as_mut_ptr()); // GL_COLOR_WRITEMASK
         let mut had_errors = true;
         for _ in 0..16 {
             if (fns.get_error)() == 0 {
@@ -473,6 +506,11 @@ impl GlHud {
         if let Some(pixels) = pixels {
             let canvas = self.renderer.canvas().expect("canvas after draw");
             let (nw, nh) = (canvas.width, canvas.height);
+            // A pixel unpack buffer bound by the game would make glTexSubImage2D
+            // treat our pixel pointer as an offset into that buffer.
+            if prev_unpack_buffer != 0 {
+                (fns.bind_buffer)(0x88EB, 0); // GL_PIXEL_UNPACK_BUFFER
+            }
             (fns.active_texture)(GL_TEXTURE0);
             (fns.bind_texture)(GL_TEXTURE_2D, self.texture);
             (fns.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
@@ -529,9 +567,16 @@ impl GlHud {
         if scissor_on {
             (fns.disable)(GL_SCISSOR_TEST);
         }
+        if stencil_on {
+            (fns.disable)(0x0B90);
+        }
+        if raster_discard_on {
+            (fns.disable)(0x8C89);
+        }
         if srgb_on {
             (fns.disable)(GL_FRAMEBUFFER_SRGB);
         }
+        (fns.color_mask)(1, 1, 1, 1);
         (fns.enable)(GL_BLEND);
         (fns.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         // Bind our texture on unit 0 on every draw: between canvas refreshes
@@ -560,6 +605,7 @@ impl GlHud {
         (fns.bind_texture)(GL_TEXTURE_2D, prev_tex as GlUint);
         (fns.active_texture)(prev_active as GlEnum);
         (fns.viewport)(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+        (fns.color_mask)((prev_color_mask[0] != 0) as u8, (prev_color_mask[1] != 0) as u8, (prev_color_mask[2] != 0) as u8, (prev_color_mask[3] != 0) as u8);
         if !blend_on {
             (fns.disable)(GL_BLEND);
         }
@@ -572,6 +618,12 @@ impl GlHud {
         if scissor_on {
             (fns.enable)(GL_SCISSOR_TEST);
         }
+        if stencil_on {
+            (fns.enable)(0x0B90);
+        }
+        if raster_discard_on {
+            (fns.enable)(0x8C89);
+        }
         if srgb_on {
             (fns.enable)(GL_FRAMEBUFFER_SRGB);
         }
@@ -579,6 +631,12 @@ impl GlHud {
         (fns.pixel_storei)(GL_UNPACK_ROW_LENGTH, prev_row_len);
         (fns.pixel_storei)(GL_UNPACK_SKIP_PIXELS, prev_skip_px);
         (fns.pixel_storei)(GL_UNPACK_SKIP_ROWS, prev_skip_rows);
+        if prev_unpack_buffer != 0 {
+            (fns.bind_buffer)(0x88EB, prev_unpack_buffer as GlUint);
+        }
+        if prev_pack_buffer != 0 {
+            (fns.bind_buffer)(0x88E1, prev_pack_buffer as GlUint);
+        }
         if had_errors {
             for _ in 0..16 {
                 if (fns.get_error)() == 0 {
@@ -974,6 +1032,12 @@ pub unsafe extern "C" fn eglSwapBuffersWithDamageKHR(
 
 #[no_mangle]
 pub unsafe extern "C" fn glXSwapBuffers(dpy: *mut c_void, drawable: u64) {
+    {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        if LOGGED.set(()).is_ok() {
+            log("glXSwapBuffers hooked");
+        }
+    }
     let next = real_symbol::<GlxSwapBuffersFn>(c"glXSwapBuffers");
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // X11 drawable size: query through libGL's glXQueryDrawable when there.

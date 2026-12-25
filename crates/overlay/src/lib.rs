@@ -902,6 +902,11 @@ impl HudRenderer {
     }
 
     /// Adds one present timestamp and returns the stats over the last second.
+    /// Drops the most recent frame (used when a swap had no GL context).
+    pub fn history_pop(&mut self) {
+        self.history.pop_back();
+    }
+
     pub fn push_frame(&mut self, ts_ns: u64) -> Option<FrameStats> {
         self.history.push_back(ts_ns);
         while self.history.len() > self.history_limit {
